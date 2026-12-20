@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Place Interface Enhancements
 // @namespace    https://greasyfork.org/users/30701-justins83-waze
-// @version      2026.12.17.01
+// @version      2026.12.20.01
 // @description  Enhancements to various Place interfaces
 // @include      https://www.waze.com/editor*
 // @include      https://www.waze.com/*/editor*
@@ -50,7 +50,7 @@
     let GLE;
     let navPointManager = null;
     var catalog = [];
-    const updateMessage = 'Updating wme utils';
+    const updateMessage = 'Fix for hours parser not appearing';
     var lastSelectedFeature;
     const SCRIPT_VERSION = GM_info.script.version.toString();
     const SCRIPT_NAME = GM_info.script.name;
@@ -2072,7 +2072,7 @@
                 );
                 var appendDiv = function (attempt) {
                     attempt = attempt || 1;
-                    var $target = $('wz-button.opening-hours-add');
+                    var $target = $('div#venue-edit-more-info');
                     if ($target.length === 0) {
                         if (attempt <= 10)
                             setTimeout(function () {
@@ -2080,7 +2080,7 @@
                             }, 100);
                         return;
                     }
-                    $target.after($PIEHoursParser.html());
+                    $target.append($PIEHoursParser.html());
                     $('#PIEAppendHours').click(async function () {
                         addHours(false);
                     });
