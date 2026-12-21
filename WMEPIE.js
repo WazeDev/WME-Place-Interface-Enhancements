@@ -317,8 +317,9 @@
     // Refreshed before each layer redraw and on map move end while a place filter or hide-area is active.
     const _venueStyleCache = new Map(); // String(venueId) -> { isPolygon, name }
     async function refreshVenueStyleCache() {
+        const venues = await sdk.DataModel.Venues.getAll();
         _venueStyleCache.clear();
-        for (const v of await sdk.DataModel.Venues.getAll()) _venueStyleCache.set(String(v.id), { isPolygon: v.geometry?.type === 'Polygon', name: v.name || '' });
+        for (const v of venues) _venueStyleCache.set(String(v.id), { isPolygon: v.geometry?.type === 'Polygon', name: v.name || '' });
     }
 
     // Set by gatherShortcutsFromSdk when SDK shortcut keys differ from settings; cleared by persistShortcutsIfChanged.
@@ -370,11 +371,11 @@
         return venue && venue.categories && venue.categories.includes('PARKING_LOT');
     }
 
-    async function isInMapExtent(geometry) {
-        // Check if a GeoJSON geometry is within the current map extent
+    async function isInMapExtent(geometry, extent) {
+        // Check if a GeoJSON geometry is within the current map extent (pass a prefetched extent to skip the SDK call)
         if (!geometry || !geometry.coordinates) return false;
 
-        const extent = await sdk.Map.getMapExtent(); // [left, bottom, right, top]
+        extent ??= await sdk.Map.getMapExtent(); // [left, bottom, right, top]
         if (!extent || extent.length < 4) return false;
 
         const [left, bottom, right, top] = extent;
@@ -839,7 +840,8 @@
             await DisplayPlaceNames();
         }));
 
-        $('[id^="_cbShowPlaceNames"]').change(pieSafe(async function () {
+        // Excludes #_cbShowPlaceNames, which already has its own handler above; matching it here ran DisplayPlaceNames twice.
+        $('[id^="_cbShowPlaceNames"]').not('#_cbShowPlaceNames').change(pieSafe(async function () {
             await DisplayPlaceNames();
         }));
 
@@ -1359,12 +1361,18 @@
             }),
         });
 
-        sdk.Events.on({
-            eventName: 'wme-data-model-objects-changed',
-            eventHandler: ({ dataModelName }) => {
-                if (dataModelName !== 'venues') return;
-            },
+        // Venue add/change/remove/save: refresh the predicate cache (if filtering) and the place-name labels (if shown).
+        const onVenuesChanged = pieSafe(async ({ dataModelName }) => {
+            if (dataModelName !== 'venues') return;
+            if (pieFilterRegex || pieHideAreaEnabled) {
+                await refreshVenueStyleCache();
+                await sdk.Map.redrawLayer({ layerName: 'venues' });
+            }
+            if (isChecked('_cbShowPlaceNames')) await DisplayPlaceNames();
         });
+        for (const eventName of ['wme-data-model-objects-changed', 'wme-data-model-objects-removed', 'wme-data-model-objects-saved']) {
+            sdk.Events.on({ eventName, eventHandler: onVenuesChanged });
+        }
 
         extprovobserver.observe(document.getElementById('edit-panel'), { childList: true, subtree: true });
 
@@ -2479,10 +2487,11 @@
         const showPLA = isChecked('_cbShowPlaceNamesPLA');
 
         if (showNames) {
-            for (const venue of await sdk.DataModel.Venues.getAll()) {
+            const [venues, zoom, extent] = await Promise.all([sdk.DataModel.Venues.getAll(), sdk.Map.getZoomLevel(), sdk.Map.getMapExtent()]);
+            for (const venue of venues) {
                 const isPoint = venueIsPoint(venue);
-                if ((isPoint && await sdk.Map.getZoomLevel() >= 17) || (!isPoint && await sdk.Map.getZoomLevel() >= 15)) {
-                    if (await isInMapExtent(venue.geometry)) {
+                if ((isPoint && zoom >= 17) || (!isPoint && zoom >= 15)) {
+                    if (await isInMapExtent(venue.geometry, extent)) {
                         if ((isPoint && showPoint) || (!isPoint && showArea && !venueIsParkingLot(venue)) || (!isPoint && showPLA && venueIsParkingLot(venue))) {
                             const placeFilter = $('#piePlaceFilter').val();
                             if (placeFilter.length > 0) {
