@@ -1370,7 +1370,7 @@
             }
             if (isChecked('_cbShowPlaceNames')) await DisplayPlaceNames();
         });
-        for (const eventName of ['wme-data-model-objects-changed', 'wme-data-model-objects-removed', 'wme-data-model-objects-saved']) {
+        for (const eventName of ['wme-data-model-objects-added', 'wme-data-model-objects-changed', 'wme-data-model-objects-removed', 'wme-data-model-objects-saved']) {
             sdk.Events.on({ eventName, eventHandler: onVenuesChanged });
         }
 
