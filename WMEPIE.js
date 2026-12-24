@@ -2,8 +2,6 @@
 // @name         WME Place Interface Enhancements
 // @namespace    https://greasyfork.org/users/30701-justins83-waze
 // @version      2026.12.24.04
-// @updateURL    none
-// @downloadURL  none
 // @description  Enhancements to various Place interfaces
 // @include      https://www.waze.com/editor*
 // @include      https://www.waze.com/*/editor*
@@ -50,7 +48,7 @@
     let GLE;
     let navPointManager = null;
     var catalog = [];
-    const updateMessage = 'Local test: replace old categories after native clear instead of appending them';
+    const updateMessage = 'Restore customizable place category shortcut icons and clear categories functionality';
     var lastSelectedFeature;
     const SCRIPT_VERSION = GM_info.script.version.toString();
     const SCRIPT_NAME = GM_info.script.name;
