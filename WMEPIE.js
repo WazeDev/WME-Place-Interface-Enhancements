@@ -22,6 +22,8 @@
 // @connect     greasyfork.org
 // @contributionURL https://github.com/WazeDev/Thank-The-Authors
 // @license      GPLv3
+// @downloadURL https://update.greasyfork.org/scripts/26340/WME%20Place%20Interface%20Enhancements.user.js
+// @updateURL https://update.greasyfork.org/scripts/26340/WME%20Place%20Interface%20Enhancements.meta.js
 // ==/UserScript==
 
 /* global W */
