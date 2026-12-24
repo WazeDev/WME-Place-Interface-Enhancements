@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         WME Place Interface Enhancements
 // @namespace    https://greasyfork.org/users/30701-justins83-waze
-// @version      2026.06.09.01
+// @version      2026.12.24.04
+// @updateURL    none
+// @downloadURL  none
 // @description  Enhancements to various Place interfaces
 // @include      https://www.waze.com/editor*
 // @include      https://www.waze.com/*/editor*
@@ -22,8 +24,6 @@
 // @connect     greasyfork.org
 // @contributionURL https://github.com/WazeDev/Thank-The-Authors
 // @license      GPLv3
-// @downloadURL https://update.greasyfork.org/scripts/26340/WME%20Place%20Interface%20Enhancements.user.js
-// @updateURL https://update.greasyfork.org/scripts/26340/WME%20Place%20Interface%20Enhancements.meta.js
 // ==/UserScript==
 
 /* global W */
@@ -50,7 +50,7 @@
     let GLE;
     let navPointManager = null;
     var catalog = [];
-    const updateMessage = 'Updating to latest Hours Parser';
+    const updateMessage = 'Local test: replace old categories after native clear instead of appending them';
     var lastSelectedFeature;
     const SCRIPT_VERSION = GM_info.script.version.toString();
     const SCRIPT_NAME = GM_info.script.name;
@@ -283,6 +283,10 @@
 
     const eventHandlers = {}; // Store handlers for this feature
     let _extProviderObserver = null;
+    let _pieCategoryRefreshTimer = null;
+    let _pieCategorySpritePromise = null;
+    let _piePendingCategoryClear = null;
+    let _pieCategoryActionSerial = 0;
 
     await init(sdk);
 
@@ -451,6 +455,7 @@
                 `<div id="divShowAreaPlaceSize" class="pie-toggle-row"><span class="pie-toggle-label">${I18n.t('pie.prefs.ShowAreaPlaceSize')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbShowAreaPlaceSize" class="pieSettingsCheckbox"><span class="pie-slider"></span></label></div>`,
                 `<div id="divShowAreaPlaceSizeImperial" class="pie-toggle-row pie-sub-row"><span class="pie-toggle-label">${I18n.t('pie.prefs.ShowImperial')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbShowAreaPlaceSizeImperial" class="pieSettingsCheckbox" disabled><span class="pie-slider"></span></label></div>`,
                 `<div id="divShowAreaPlaceSizeMetric" class="pie-toggle-row pie-sub-row"><span class="pie-toggle-label">${I18n.t('pie.prefs.ShowMetric')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbShowAreaPlaceSizeMetric" class="pieSettingsCheckbox" disabled><span class="pie-slider"></span></label></div>`,
+                `<div id="divAddPlaceCategoriesButtons" class="pie-toggle-row"><span class="pie-toggle-label">${I18n.t('pie.prefs.ShowPlaceCategoryButtons')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbAddPlaceCategoriesButtons" class="pieSettingsCheckbox"><span class="pie-slider"></span></label></div>`,
                 `<div id="divShowPlaceLocatorCrosshair" class="pie-toggle-row" title="${I18n.t('pie.prefs.ShowPlaceLocatorCrosshairTitle')}"><span class="pie-toggle-label">${I18n.t('pie.prefs.ShowPlaceLocatorCrosshair')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbShowPlaceLocatorCrosshair" class="pieSettingsCheckbox"><span class="pie-slider"></span></label></div>`,
                 `<div class="pie-toggle-row pie-sub-row"><span class="pie-toggle-label">${I18n.t('pie.prefs.ProdPL')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbPlaceLocatorCrosshairProdPL" class="pieSettingsCheckbox"><span class="pie-slider"></span></label></div>`,
                 `<div class="pie-toggle-row pie-sub-row" title="${I18n.t('pie.prefs.ZoomTitle')}"><span class="pie-toggle-label">${I18n.t('pie.prefs.Zoom')}</span><select id="piePlaceZoom" class="pie-select"><option value="22">22</option><option value="21">21</option><option value="20">20</option><option value="19">19</option><option value="18">18</option><option value="17">17</option><option value="16">16</option><option value="15">15</option><option value="14">14</option><option value="13">13</option><option value="12">12</option></select></div>`,
@@ -979,6 +984,7 @@
         });
 
         //Load settings to interface
+        setChecked('_cbAddPlaceCategoriesButtons', settings.AddPlaceCategoriesButtons);
         setChecked('_cbShowAreaPlaceSize', settings.ShowAreaPlaceSize);
         setChecked('_cbShowAreaPlaceSizeImperial', settings.ShowAreaPlaceSizeImperial);
         setChecked('_cbShowAreaPlaceSizeMetric', settings.ShowAreaPlaceSizeMetric);
@@ -1136,6 +1142,7 @@
             var settingName = $(this)[0].id.substr(3);
             settings[settingName] = this.checked;
             saveSettings();
+            if (settingName === 'AddPlaceCategoriesButtons') AddPlaceCategoriesButtons();
         });
 
         $('#piePlaceZoom').change(async function () {
@@ -1208,6 +1215,7 @@
             if (!this.value || this.value === 'NONE') settings[`CreateItem${itemNum}Shortcut`] = { raw: null, combo: null };
             saveSettings();
             _refreshItemShortcut(itemNum);
+            AddPlaceCategoriesButtons();
         });
 
         //Load settings into Place Customization list options
@@ -1306,6 +1314,9 @@
         });
 
         extprovobserver.observe(document.getElementById('edit-panel'), { childList: true, subtree: true });
+
+        // Restore the legacy category shortcuts separately from other PIE features.
+        initPlaceCategoryButtons();
 
         sdk.Events.on({
             eventName: 'wme-selection-changed',
@@ -2025,6 +2036,304 @@
         });
     }
 
+    // Legacy category buttons: use SDK category IDs and the current Place-name anchor.
+    function getCategoryButtonVenue() {
+        if (!settings.AddPlaceCategoriesButtons) return null;
+        try {
+            const selection = safeGetSelection();
+            if (selection?.objectType !== 'venue' || selection.ids?.length !== 1) return null;
+            const venue = sdk.DataModel.Venues.getById({ venueId: selection.ids[0] });
+            if (!venue || !Array.isArray(venue.categories) || venue.isResidential ||
+                venue.categories.includes(resCategory) || venue.categories.includes('PARKING_LOT')) return null;
+            if (!sdk.DataModel.Venues.hasPermissions({ venueId: venue.id, permission: 'EDIT_PROPERTIES' })) return null;
+            return venue;
+        } catch (_) {
+            return null; // Fail closed if selection, permissions or the SDK are unavailable.
+        }
+    }
+
+    // Native clear can empty the chips without changing the SDK category list.
+    // Remember the explicit clear request for only this selection. If a real
+    // intervening category change is observed, cancel rather than overwrite it.
+    function hasPendingCategoryClear(venue) {
+        if (!_piePendingCategoryClear) return false;
+        if (!venue || venue.id !== _piePendingCategoryClear.venueId ||
+            (venue.categories.length && JSON.stringify(venue.categories) !== _piePendingCategoryClear.originalCategories)) {
+            _piePendingCategoryClear = null;
+            return false;
+        }
+        return true;
+    }
+
+    function getCategoryButtonAnchor() {
+        const name = document.querySelector(WME_DOM.venueNameInput);
+        const panel = name?.closest(WME_DOM.venueEditGeneral);
+        if (!name || !panel || !name.getClientRects().length) return null;
+        const group = name.closest('.form-group, .name-control');
+        if (group && group !== panel && panel.contains(group)) return group;
+        // PIE already uses the name input's parent as its name group.
+        return name.parentElement !== panel ? name.parentElement : name;
+    }
+
+    // The native category control is a WZ-MULTI-SELECT inside categoriesControl--*.
+    // Its remove-all host is slotted through WZ-AUTOCOMPLETE in an open shadow tree.
+    // Never search the entire editor or click a clear button belonging to another field.
+    function getNativeCategoryClearButton() {
+        const panel = document.querySelector(WME_DOM.venueEditGeneral);
+        if (!panel) return null;
+        const groups = panel.querySelectorAll('div.form-group[class*="categoriesControl--"]');
+        if (groups.length !== 1) return null;
+        const multi = groups[0].querySelectorAll('wz-multi-select');
+        if (multi.length !== 1) return null;
+
+        const hosts = [];
+        const selector = 'wz-button#remove-all-button.multi-select-chips-remove-all';
+        function scan(root) {
+            if (!root) return;
+            for (const el of root.querySelectorAll('*')) {
+                if (el.matches(selector)) hosts.push(el);
+                if (el.shadowRoot) scan(el.shadowRoot);
+            }
+        }
+        scan(multi[0]);
+        scan(multi[0].shadowRoot);
+        if (hosts.length !== 1) return null;
+        const host = hosts[0];
+        const inner = host.shadowRoot?.querySelectorAll('button.wz-button.clear-icon[type="button"]');
+        if (inner?.length !== 1) return null;
+        const button = inner[0];
+        if (!button.isConnected || button.disabled || host.hasAttribute('disabled') ||
+            host.getAttribute('aria-disabled') === 'true' || !button.getClientRects().length) return null;
+        if (getComputedStyle(button).visibility === 'hidden') return null;
+        return button;
+    }
+
+    // The original PIE buttons used a parent-category WME toolbar sprite, even
+    // for subcategories. Retain that mapping and the exact category tooltip.
+    function getCategoryButtonIconKey(id) {
+        const sub = sdk.DataModel.Venues.getVenueSubCategories().find(s => s.subCategoryId === id);
+        const key = (sub?.categoryId || id).toLowerCase().replaceAll('_', '-');
+        if (key === 'culture-and-entertainment') return 'culture-and-entertainement';
+        return key;
+    }
+
+    function loadCategorySprite() {
+        // The original asset may have been retired. Probe once; keep fallback
+        // glyphs if the image is unavailable, blocked or does not load.
+        if (!_pieCategorySpritePromise) {
+            _pieCategorySpritePromise = new Promise(resolve => {
+                const sprite = new Image();
+                const timer = setTimeout(() => resolve(null), 4000);
+                sprite.onload = () => {
+                    clearTimeout(timer);
+                    resolve(sprite.naturalWidth >= 99 && sprite.naturalHeight >= 87 ? sprite.src : null);
+                };
+                sprite.onerror = () => { clearTimeout(timer); resolve(null); };
+                sprite.src = 'https://editor-assets.waze.com/beta/img/toolbar022c8e4d1f16c3825705364ff337bf1b.png';
+            });
+        }
+        return _pieCategorySpritePromise;
+    }
+
+    function renderCategoryButtonIcon(button, category, iconKey) {
+        if (!category) {
+            button.textContent = '×';
+            return;
+        }
+        const fallback = {
+            'car-services': 'car',
+            'transportation': 'bus',
+            'professional-and-public': 'building',
+            'shopping-and-services': 'shopping-cart',
+            'food-and-drink': 'cutlery',
+            'culture-and-entertainement': 'film',
+            'other': 'map-marker',
+            'lodging': 'bed',
+            'outdoors': 'tree',
+            'natural-features': 'leaf',
+            'crisis-location': 'exclamation-triangle'
+        };
+        const legacyKeys = new Set(['car-services', 'transportation', 'professional-and-public',
+            'shopping-and-services', 'food-and-drink', 'culture-and-entertainement', 'other',
+            'lodging', 'outdoors', 'natural-features']);
+        const glyph = document.createElement('i');
+        glyph.className = 'fa fa-' + (fallback[iconKey] || 'map-marker');
+        glyph.setAttribute('aria-hidden', 'true');
+        button.append(glyph);
+        if (legacyKeys.has(iconKey)) {
+            loadCategorySprite().then(url => {
+                if (!url || !button.isConnected) return;
+                const sprite = document.createElement('span');
+                sprite.className = 'pie-category-sprite pie-' + iconKey;
+                sprite.setAttribute('aria-hidden', 'true');
+                // The verified 1x asset is used even on high-DPI screens,
+                // so an unavailable 2x legacy URL cannot blank the button.
+                sprite.style.backgroundImage = 'url("' + url + '")';
+                sprite.style.backgroundSize = '99px 87px';
+                glyph.replaceWith(sprite);
+            });
+        }
+    }
+
+    function getCategoryButtonOptions() {
+        const options = [];
+        const seen = new Set();
+        for (const id of settings.NewPlacesList.slice(0, 12)) {
+            if (!id || id === 'NONE' || id === resCategory || id === 'PARKING_LOT' || seen.has(id)) continue;
+            const label = _getCategoryLocalizedName(id);
+            if (!label) continue;
+            seen.add(id);
+            options.push({ id, label, iconKey: getCategoryButtonIconKey(id) });
+        }
+        return options;
+    }
+
+    function scheduleCategoryButtons() {
+        if (_pieCategoryRefreshTimer !== null) return;
+        _pieCategoryRefreshTimer = setTimeout(() => {
+            _pieCategoryRefreshTimer = null;
+            AddPlaceCategoriesButtons();
+        }, 50);
+    }
+
+    function initPlaceCategoryButtons() {
+        // Observe panel rebuilds and deferred rendering, not the entire map.
+        const editPanel = document.getElementById('edit-panel');
+        if (editPanel) {
+            const observer = new MutationObserver(scheduleCategoryButtons);
+            // Watch the containing sidebar as well, so a replaced edit-panel is covered.
+            observer.observe(editPanel.parentElement || editPanel, { childList: true, subtree: true,
+                attributes: true, attributeFilter: ['hidden', 'aria-hidden', 'style', 'class'] });
+        }
+        sdk.Events.on({ eventName: 'wme-selection-changed', eventHandler: () => {
+            // A same-venue refresh may be triggered by native clear; preserve
+            // the intent only while the same single editable place is selected.
+            hasPendingCategoryClear(getCategoryButtonVenue());
+            document.getElementById('piePlaceCategoriesButtonsContainer')?.remove();
+            scheduleCategoryButtons();
+        } });
+        sdk.Events.on({ eventName: 'wme-after-undo', eventHandler: () => {
+            _pieCategoryActionSerial++;
+            _piePendingCategoryClear = null;
+            scheduleCategoryButtons();
+        } });
+        sdk.Events.on({ eventName: 'wme-data-model-objects-changed', eventHandler: ({ dataModelName }) => {
+            if (dataModelName === 'venues') scheduleCategoryButtons();
+        } });
+        for (const eventName of ['wme-after-edit', 'wme-after-redo-clear', 'wme-no-edits']) {
+            sdk.Events.on({ eventName, eventHandler: scheduleCategoryButtons });
+        }
+        scheduleCategoryButtons();
+    }
+
+    function AddPlaceCategoriesButtons() {
+        const row = document.getElementById('piePlaceCategoriesButtonsContainer');
+        const venue = getCategoryButtonVenue();
+        const anchor = getCategoryButtonAnchor();
+        if (!venue || !anchor) {
+            if (!venue) _piePendingCategoryClear = null;
+            row?.remove();
+            return;
+        }
+        const pendingClear = hasPendingCategoryClear(venue);
+        let options;
+        try { options = getCategoryButtonOptions(); }
+        catch (_) { row?.remove(); return; }
+        const signature = JSON.stringify([venue.id, venue.categories, options, pendingClear]);
+        if (row?.dataset.signature === signature && row.nextElementSibling === anchor) return;
+        row?.remove();
+
+        const container = document.createElement('div');
+        container.id = 'piePlaceCategoriesButtonsContainer';
+        container.dataset.signature = signature;
+        const buttons = document.createElement('div');
+        buttons.className = 'pie-category-buttons';
+        buttons.setAttribute('role', 'group');
+        buttons.setAttribute('aria-label', 'PIE place category shortcuts');
+        const status = document.createElement('div');
+        status.className = 'pie-category-status';
+        status.setAttribute('role', 'status');
+        if (pendingClear) {
+            status.textContent = 'Cleared — choose a replacement category.';
+            status.classList.add('pie-category-pending');
+        }
+        container.append(buttons, status);
+        const addButton = (label, category, iconKey) => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.title = category ? (pendingClear ? 'Replace with: ' : 'Add category: ') + label : 'Clear current categories (choose a replacement next)';
+            button.setAttribute('aria-label', button.title);
+            renderCategoryButtonIcon(button, category, iconKey);
+            button.disabled = category ? !pendingClear && venue.categories.includes(category) : pendingClear || !venue.categories.length;
+            if (!category) button.classList.add('pie-category-clear');
+            button.addEventListener('click', event => {
+                event.preventDefault();
+                event.stopPropagation();
+                // A button from an old or hidden panel must never modify a new selection.
+                const current = getCategoryButtonVenue();
+                if (!container.isConnected || !container.getClientRects().length ||
+                    !current || current.id !== venue.id || !getCategoryButtonAnchor()) return;
+                const replacePending = hasPendingCategoryClear(current);
+                // If native/other edits changed the list since this row was built,
+                // refresh it first rather than silently applying a different action.
+                if (replacePending !== pendingClear) {
+                    scheduleCategoryButtons();
+                    return;
+                }
+                if (category && !replacePending && current.categories.includes(category)) return;
+                if (!category && (replacePending || !current.categories.length)) return;
+                const actionSerial = ++_pieCategoryActionSerial;
+                try {
+                    if (category) {
+                        // After Clear, replace the complete SDK list once. Otherwise
+                        // keep the existing additive behavior. Never invoke Save.
+                        const categories = replacePending ? [category] : [...current.categories, category];
+                        sdk.DataModel.Venues.updateVenue({ venueId: current.id, categories });
+                        _piePendingCategoryClear = null;
+                        if (replacePending) {
+                            setTimeout(() => {
+                                if (actionSerial !== _pieCategoryActionSerial) return;
+                                const selected = getCategoryButtonVenue();
+                                if (!selected || selected.id !== current.id || hasPendingCategoryClear(selected)) return;
+                                if (selected.categories.length !== 1 || selected.categories[0] !== category) {
+                                    const liveStatus = document.querySelector('#piePlaceCategoriesButtonsContainer .pie-category-status');
+                                    if (liveStatus) liveStatus.textContent = 'WME did not confirm the replacement. Verify categories before saving.';
+                                }
+                            }, 250);
+                        }
+                    } else {
+                        const nativeClear = getNativeCategoryClearButton();
+                        if (!nativeClear) {
+                            status.textContent = 'Native category clear button not available. No edit was made.';
+                            return;
+                        }
+                        // Arm replacement before invoking the native control, which
+                        // may synchronously refresh the panel or notify selection.
+                        _piePendingCategoryClear = { venueId: current.id, originalCategories: JSON.stringify(current.categories) };
+                        try {
+                            nativeClear.click();
+                        } catch (error) {
+                            _piePendingCategoryClear = null;
+                            throw error;
+                        }
+                        // Rebuild immediately so previously assigned categories are
+                        // available as replacement choices even if the SDK is stale.
+                        AddPlaceCategoriesButtons();
+                    }
+                } catch (error) {
+                    console.warn('[PIE] Category shortcut rejected:', error);
+                    status.textContent = 'WME rejected the category edit. No automatic save was attempted.';
+                    status.classList.remove('pie-category-pending');
+                }
+                scheduleCategoryButtons();
+            });
+            buttons.append(button);
+        };
+        addButton('Clear categories', null);
+        options.forEach(({ id, label, iconKey }) => addButton(label, id, iconKey));
+        anchor.before(container);
+    }
+
     function PlaceMenuShortcut(itemNum) {
         const cat = settings.NewPlacesList[itemNum - 1];
         if (!cat || cat === 'NONE') return;
@@ -2072,7 +2381,7 @@
                 );
                 var appendDiv = function (attempt) {
                     attempt = attempt || 1;
-                    var $target = $('wz-button.opening-hours-add');
+                    var $target = $('div#venue-edit-more-info');
                     if ($target.length === 0) {
                         if (attempt <= 10)
                             setTimeout(function () {
@@ -2080,7 +2389,7 @@
                             }, 100);
                         return;
                     }
-                    $target.after($PIEHoursParser.html());
+                    $target.append($PIEHoursParser.html());
                     $('#PIEAppendHours').click(async function () {
                         addHours(false);
                     });
@@ -3539,6 +3848,19 @@
       .neim {width:15%; background:url("http://i62.tinypic.com/2cqfqxf.gif") right center no-repeat;}
       /* ── PSE (unchanged) ───────────────────────────────────────── */
       .PSESelected {border:3px solid #ee9900;}
+      /* Restored category buttons; WME theme variables work in light/dark mode. */
+      #piePlaceCategoriesButtonsContainer { margin: 4px 0 8px; }
+      #piePlaceCategoriesButtonsContainer .pie-category-buttons { display:flex; flex-wrap:wrap; align-items:center; gap:2px; }
+      #piePlaceCategoriesButtonsContainer button { display:inline-flex; align-items:center; justify-content:center; flex:0 0 22px; width:22px; height:23px; box-sizing:border-box; font:inherit; font-size:14px; line-height:1; padding:0; border:1px solid var(--hairline, currentColor); border-radius:4px; background:var(--surface_default, transparent); color:var(--content_default, inherit); cursor:pointer; }
+      #piePlaceCategoriesButtonsContainer .pie-category-sprite { display:inline-block; background-repeat:no-repeat; flex-shrink:0; }
+      [wz-theme="dark"] #piePlaceCategoriesButtonsContainer .pie-category-sprite { filter:brightness(0) invert(1); }
+      #piePlaceCategoriesButtonsContainer button:hover:not(:disabled) { background:var(--surface_hover, transparent); border-color:currentColor; }
+      #piePlaceCategoriesButtonsContainer button:focus-visible { outline:2px solid currentColor; outline-offset:1px; }
+      #piePlaceCategoriesButtonsContainer button:disabled { opacity:.55; cursor:default; }
+      #piePlaceCategoriesButtonsContainer .pie-category-clear { color:var(--alarming, #c93434); font-size:21px; font-weight:bold; }
+      #piePlaceCategoriesButtonsContainer .pie-category-status { font-size:11px; color:var(--alarming, #c93434); }
+      #piePlaceCategoriesButtonsContainer .pie-category-status.pie-category-pending { color:var(--content_p2, inherit); }
+      #piePlaceCategoriesButtonsContainer .pie-category-status:empty { display:none; }
       /* ── Category icon sprites (unchanged) ─────────────────────── */
       .pie-car-services {background-image: url(//editor-assets.waze.com/beta/img/toolbar022c8e4d1f16c3825705364ff337bf1b.png); background-position: -29px -63px; width: 14px; height: 13px; } @media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) { .pie-car-services {background-image: url(//editor-assets.waze.com/beta/img/toolbar@2xcd8b2ab08e978d00eeee7817e1a0edda.png); background-size: 99px 87px; } }
       .pie-transportation {background-image: url(//editor-assets.waze.com/beta/img/toolbar022c8e4d1f16c3825705364ff337bf1b.png); background-position: -56px -63px; width: 12px; height: 12px; } @media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) {.pie-transportation {background-image: url(//editor-assets.waze.com/beta/img/toolbar@2xcd8b2ab08e978d00eeee7817e1a0edda.png);background-size: 99px 87px; } }
@@ -3782,6 +4104,7 @@
             ShowAreaPlaceSizeImperial: false,
             ShowAreaPlaceSizeMetric: false,
             ShowLockButtonsRPP: true,
+            AddPlaceCategoriesButtons: true, // honor any saved legacy value; enable for this test if absent
             NewPlacesList: sdk.DataModel.Venues.getVenueMainCategories().map((c) => c.id),
             EditRPPAfterCreated: false,
             UseStreetFromClosestSeg: false,
@@ -3873,6 +4196,7 @@
                 ShowAreaPlaceSizeImperial: settings.ShowAreaPlaceSizeImperial,
                 ShowAreaPlaceSizeMetric: settings.ShowAreaPlaceSizeMetric,
                 ShowLockButtonsRPP: settings.ShowLockButtonsRPP,
+                AddPlaceCategoriesButtons: settings.AddPlaceCategoriesButtons,
                 NewPlacesList: settings.NewPlacesList,
                 EditRPPAfterCreated: settings.EditRPPAfterCreated,
                 UseStreetFromClosestSeg: settings.UseStreetFromClosestSeg,
@@ -3982,7 +4306,7 @@
                     ZoomTitle: 'The zoom level to use when centering on a Place',
                     ShowAddressSearch: 'Address search button',
                     ShowAddressSearchTitle: "Show a magnifying glass next to the Place's address.  Clicking this button will load the address into the search box",
-                    ShowPlaceCategoryButtons: 'Add Place category buttons above the categories selection',
+                    ShowPlaceCategoryButtons: 'Show place category buttons above the name',
                     ShowPLAButton: 'Show parking lot button',
                     ShowPLAButtonTitle: "Starts creation mode for a Parking Lot Area Place and will set the name to match this Place\'s name when complete",
                     ShowCopyPlaceButton: 'Copy place button',
@@ -4251,7 +4575,7 @@
                     ZoomTitle: "Niveau de zoom utilisé lorsqu'on se centre sur un lieu",
                     ShowAddressSearch: "Icône de recherche d'adresse",
                     ShowAddressSearchTitle: "Affiche une loupe à côté de l'adresse du lieu. Cliquer ce bouton chargera l'adresse dans la barre de recherche",
-                    ShowPlaceCategoryButtons: 'Ajouter des icônes de catégorie au dessus de la sélection de catégories',
+                    ShowPlaceCategoryButtons: 'Afficher les boutons de catégories au-dessus du nom',
                     ShowPLAButton: 'Afficher le bouton de création de parking',
                     ShowPLAButtonTitle: 'Démarre le mode création de parking pour tracer un parking qui aura le nom du lieu sélectionné',
                     ShowCopyPlaceButton: 'Bouton de clonage de lieu',
