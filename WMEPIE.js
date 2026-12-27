@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Place Interface Enhancements
 // @namespace    https://greasyfork.org/users/30701-justins83-waze
-// @version      2026.12.20.02
+// @version      2026.12.27.00
 // @description  Enhancements to various Place interfaces
 // @include      https://www.waze.com/editor*
 // @include      https://www.waze.com/*/editor*
@@ -97,6 +97,38 @@
         categoriesMultiSelect:  'wz-multi-select',                                    // inside categoriesGroup
         categoriesRemoveAll:    'wz-button#remove-all-button.multi-select-chips-remove-all', // shadow-DOM host, slotted via wz-autocomplete
         categoriesClearIcon:    'button.wz-button.clear-icon[type="button"]',         // inner button in categoriesRemoveAll's shadow root
+        // Sidebar and edit panel
+        editPanel:              '#edit-panel',
+        venueEditMoreInfo:      'div#venue-edit-more-info',
+        venueEditPhotos:        '#venue-edit-photos',
+        houseNumberField:       '.form-control.house-number', // RPP house-number input (light DOM)
+        houseNumberShadowInput: 'input',                      // input inside houseNumber's shadow root
+        urlInput:               'input[name="url"]',
+        externalProvidersList:  '.external-providers-list',
+        externalProviderContent:'.external-provider-content',
+        externalProviderItem:   'wz-list-item',
+        externalProviderUrl:    'a.url',
+        aliasItem:              '.alias-item',
+        aliasItemContent:       '.alias-item-content',
+        addressGroup:           '.form-group',
+        // Shortcuts, chat, layer switcher, permalink
+        shortcutsDialog:        '#shortcuts-dialog',
+        chatOverlay:            '#chat-overlay',
+        savePopover:            '.save-popover-container',
+        changesLogRegion:       '.changes-log-region',
+        mapLightboxContent:     '#map-lightbox > div',
+        layerGroupPlaces:       '#layer-switcher-group_places',
+        layerItemParking:       '#layer-switcher-item_parking_places',
+        layerItemResidential:   '#layer-switcher-item_residential_places',
+        layerItemVenues:        '#layer-switcher-item_venues',
+        permalinkLink:          '.WazeControlPermalink>a.fa-link',
+        permalinkFallback:      '.permalink',
+        // Shadow DOM and generated elements
+        sidebarAlertButton:     'wz-button',
+        sidebarAlertButtonInner:'button',
+        searchTextInput:        'wz-text-input',
+        searchInput:            'input',
+        olGeometryPointHandle:  'circle[id^="OpenLayers_Geometry_Point_"]', // OpenLayers output, used in injected CSS
     };
 
     const layerNames = {
@@ -1351,7 +1383,7 @@
         document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveShortcutsNow(); });
         // Shortcut edits happen inside #shortcuts-dialog; read the SDK after each click/key release there.
         for (const type of ['click', 'keyup']) {
-            document.addEventListener(type, () => { if (document.getElementById('shortcuts-dialog')) setTimeout(saveShortcutsNow, 0); }, true);
+            document.addEventListener(type, () => { if (document.querySelector(WME_DOM.shortcutsDialog)) setTimeout(saveShortcutsNow, 0); }, true);
         }
 
         // for...of instead of forEach: the body awaits, and forEach would ignore those promises.
@@ -1398,7 +1430,7 @@
             sdk.Events.on({ eventName, eventHandler: onVenuesChanged });
         }
 
-        extprovobserver.observe(document.getElementById('edit-panel'), { childList: true, subtree: true });
+        extprovobserver.observe(document.querySelector(WME_DOM.editPanel), { childList: true, subtree: true });
 
         // Restored category shortcut row; independent of the other Place features above.
         initPlaceCategoryButtons();
@@ -1410,22 +1442,22 @@
                 if (await hasPlaceSelected()) {
                     setTimeout(pieSafe(async () => {
                         //Trim whitespace from start and end of house number field on Places
-                        $('.form-control.house-number').focusout(pieSafe(async function () {
-                            $('.form-control.house-number')[0].value = $('.form-control.house-number')[0].value.trim();
+                        $(WME_DOM.houseNumberField).focusout(pieSafe(async function () {
+                            $(WME_DOM.houseNumberField)[0].value = $(WME_DOM.houseNumberField)[0].value.trim();
                         }));
 
                         //Make Website label a clickable link to the set website
                         let placeURL = (await getSelectedFeatures())[0]?.url || '';
 
-                        $('input[name="url"]').focusout(pieSafe(async function () {
-                            placeURL = $('input[name="url"]')[0].value.trim();
+                        $(WME_DOM.urlInput).focusout(pieSafe(async function () {
+                            placeURL = $(WME_DOM.urlInput)[0].value.trim();
                             if (placeURL == '') {
-                                $('input[name="url"]').parent().parent().find('label').unwrap();
+                                $(WME_DOM.urlInput).parent().parent().find('label').unwrap();
                                 return;
                             }
                             if (!placeURL.startsWith('http')) placeURL = 'https://' + placeURL;
                             if ($('#websiteLink').length == 0)
-                                $('input[name="url"]')
+                                $(WME_DOM.urlInput)
                                     .parent()
                                     .parent()
                                     .find('label')
@@ -1434,13 +1466,13 @@
                         }));
                         if (placeURL != '') {
                             if (!placeURL.startsWith('http')) placeURL = 'https://' + placeURL;
-                            $('input[name="url"]')
+                            $(WME_DOM.urlInput)
                                 .parent()
                                 .parent()
                                 .find('label')
                                 .wrap('<a href="' + placeURL + '" id="websiteLink" target="_blank" style="cursor:pointer;"></a>');
-                            $('input[name="url"]').parent().parent().find('label').css('text-decoration', 'underline');
-                            $('input[name="url"]').parent().parent().find('label').css('cursor', 'pointer');
+                            $(WME_DOM.urlInput).parent().parent().find('label').css('text-decoration', 'underline');
+                            $(WME_DOM.urlInput).parent().parent().find('label').css('cursor', 'pointer');
                         }
                     }), 0);
                 }
@@ -1452,8 +1484,8 @@
 
         if (settings.ShowPlaceNames) await DisplayPlaceNames();
 
-        wazePL = document.querySelector('.WazeControlPermalink>a.fa-link');
-        if (wazePL == null) wazePL = document.querySelector('.permalink');
+        wazePL = document.querySelector(WME_DOM.permalinkLink);
+        if (wazePL == null) wazePL = document.querySelector(WME_DOM.permalinkFallback);
         wazePL.id = 'wazePermalink';
 
         /******** Hours Parser ************/
@@ -1684,8 +1716,8 @@
     function togglePhotoViewerMouseEvent() {
         //if the Places category is not enabled or all of the Place options are not enabled, don't allow opening the viewer - nothing will display.
         if (
-            !$('#layer-switcher-group_places').prop('checked') ||
-            (!$('#layer-switcher-item_parking_places').prop('checked') && !$('#layer-switcher-item_residential_places').prop('checked') && !$('#layer-switcher-item_venues').prop('checked'))
+            !$(WME_DOM.layerGroupPlaces).prop('checked') ||
+            (!$(WME_DOM.layerItemParking).prop('checked') && !$(WME_DOM.layerItemResidential).prop('checked') && !$(WME_DOM.layerItemVenues).prop('checked'))
         ) {
             $('#photoViewerButton').css('cursor', 'not-allowed');
             $('#photoViewerButton').attr('title', 'Enable the Places layers to use this tool');
@@ -1702,15 +1734,15 @@
 
     function hide_visio() {
         $('#photoViewerMainDiv').css('display', 'none');
-        $('#chat-overlay').css('display', 'block');
+        $(WME_DOM.chatOverlay).css('display', 'block');
         $('#launchDiv').css('display', 'inline-block');
         $('#photoViewerZoom').remove();
     }
     async function show_visio() {
-        $('.save-popover-container').css('z-index', 1011);
-        $('.changes-log-region').css('z-index', 1012);
+        $(WME_DOM.savePopover).css('z-index', 1011);
+        $(WME_DOM.changesLogRegion).css('z-index', 1012);
         $('#photoViewerMainDiv').css('display', 'block');
-        $('#chat-overlay').css('display', 'none');
+        $(WME_DOM.chatOverlay).css('display', 'none');
         $('#launchDiv').css('display', 'none');
         await Photos_scan();
     }
@@ -1950,7 +1982,7 @@
                         return async function () {
                             Photos_zoom(venue, imageid, approved);
                             await sdk.Editing.clearSelection();
-                            $('#venue-edit-photos').css('display', 'block');
+                            $(WME_DOM.venueEditPhotos).css('display', 'block');
                             $(WME_DOM.venueEditGeneral).css('display', 'none');
                         };
                     })(img.id, venue, img.isApproved),
@@ -2172,7 +2204,7 @@
                 );
                 var appendDiv = function (attempt) {
                     attempt = attempt || 1;
-                    var $target = $('div#venue-edit-more-info');
+                    var $target = $(WME_DOM.venueEditMoreInfo);
                     if ($target.length === 0) {
                         if (attempt <= 10)
                             setTimeout(function () {
@@ -2273,7 +2305,7 @@
         // Inject a <style> to resize them via CSS instead of poking OL internals.
         $('#pieGeoHandleStyle').remove();
         if (radius > 6) {
-            $('<style id="pieGeoHandleStyle">').text(`circle[id^="OpenLayers_Geometry_Point_"][fill="white"][r="6"] { r: ${radius}px !important; }`).appendTo('head');
+            $('<style id="pieGeoHandleStyle">').text(`${WME_DOM.olGeometryPointHandle}[fill="white"][r="6"] { r: ${radius}px !important; }`).appendTo('head');
         }
     }
 
@@ -2358,7 +2390,7 @@
         const a = await sdk.Map.getZoomLevel() > 15,
               b = await sdk.Map.isLayerVisible({ layerName: 'venues' }),
               c = await sdk.Map.isLayerVisible({ layerName: _PIE_CLOSEST_SEGMENT_LAYER }),
-              d = !$('#map-lightbox > div').is(':visible'),
+              d = !$(WME_DOM.mapLightboxContent).is(':visible'),
               e = sel !== null && sel.objectType !== 'bigJunction';
         return a && b && c && d && e;
     }
@@ -2573,14 +2605,14 @@
     var newPlaceCategory = '';
     async function startPlacementMode(category, isPoint) {
         if (category === 'PARKING_LOT') {
-            if (!$('#layer-switcher-item_parking_places').prop('checked')) {
-                if (!$('#layer-switcher-group_places').prop('checked')) $('#layer-switcher-group_places').trigger('click');
-                $('#layer-switcher-item_parking_places').trigger('click');
+            if (!$(WME_DOM.layerItemParking).prop('checked')) {
+                if (!$(WME_DOM.layerGroupPlaces).prop('checked')) $(WME_DOM.layerGroupPlaces).trigger('click');
+                $(WME_DOM.layerItemParking).trigger('click');
             }
         } else if (category === resCategory) {
-            if (!$('#layer-switcher-item_residential_places').prop('checked')) {
-                if (!$('#layer-switcher-group_places').prop('checked')) $('#layer-switcher-group_places').trigger('click');
-                $('#layer-switcher-item_residential_places').trigger('click');
+            if (!$(WME_DOM.layerItemResidential).prop('checked')) {
+                if (!$(WME_DOM.layerGroupPlaces).prop('checked')) $(WME_DOM.layerGroupPlaces).trigger('click');
+                $(WME_DOM.layerItemResidential).trigger('click');
             }
         }
         newPlaceCategory = category;
@@ -2693,7 +2725,7 @@
         if ($(WME_DOM.addressFullAddress).length > 0) {
             $(WME_DOM.addressFullAddress).trigger('click');
             await new Promise((r) => setTimeout(r, 150));
-            $('input', $(WME_DOM.houseNumber)[0].shadowRoot).focus();
+            $(WME_DOM.houseNumberShadowInput, $(WME_DOM.houseNumber)[0].shadowRoot).focus();
         } else if (rppTries < 1000) {
             console.log('WMEPIE: waiting for .full-address');
             setTimeout(pieSafe(async function () {
@@ -2793,8 +2825,8 @@
             // The "Review requests" button lives inside wz-alert's shadow DOM as a wz-button,
             // which in turn wraps a native <button> in its own shadow DOM.
             const wzAlert = document.querySelector(WME_DOM.sidebarAlert);
-            const wzBtn = wzAlert?.shadowRoot?.querySelector('wz-button');
-            const btn = wzBtn?.shadowRoot?.querySelector('button') ?? wzBtn;
+            const wzBtn = wzAlert?.shadowRoot?.querySelector(WME_DOM.sidebarAlertButton);
+            const btn = wzBtn?.shadowRoot?.querySelector(WME_DOM.sidebarAlertButtonInner) ?? wzBtn;
             if (btn) btn.click();
         }, 300);
     }
@@ -3480,7 +3512,7 @@
 
     function initPlaceCategoryButtons() {
         // Observe panel rebuilds and deferred rendering, not the entire map.
-        const editPanel = document.getElementById('edit-panel');
+        const editPanel = document.querySelector(WME_DOM.editPanel);
         if (editPanel) {
             const observer = new MutationObserver(() => scheduleCategoryButtons());
             // Watch the containing sidebar as well, so a replaced edit-panel is covered.
@@ -3638,7 +3670,7 @@
 
     function getOrCreateAddressButtonContainer() {
         if (!$('#pieAddressButtonsContainer').length) {
-            const $addressGroup = $(WME_DOM.addressEdit).closest('.form-group');
+            const $addressGroup = $(WME_DOM.addressEdit).closest(WME_DOM.addressGroup);
             $addressGroup.css('position', 'relative');
             $addressGroup.prepend('<div id="pieAddressButtonsContainer" style="position:absolute; top:4px; right:4px; z-index:100; display:flex; gap:4px; align-items:center;"></div>');
         }
@@ -3669,11 +3701,11 @@
 
     function _applyExtProviderTitles() {
         // Skip items already processed by PIE
-        $('.external-provider-content:not([data-pie-ext])').each(function () {
+        $((WME_DOM.externalProviderContent + ':not([data-pie-ext])')).each(function () {
             const $content = $(this);
             const fullText = $content.text().trim();
             if (!fullText) return;
-            const href = $content.closest('wz-list-item').find('a.url').attr('href') || '';
+            const href = $content.closest(WME_DOM.externalProviderItem).find(WME_DOM.externalProviderUrl).attr('href') || '';
             const cidMatch = href.match(/cid=(\d+)/);
             // Mark as processed so MutationObserver reruns don't double-inject
             $content.attr('data-pie-ext', '1');
@@ -3701,7 +3733,7 @@
         _applyExtProviderTitles();
 
         // External provider data loads async — watch the list for items added after our delay
-        const list = document.querySelector('.external-providers-list');
+        const list = document.querySelector(WME_DOM.externalProvidersList);
         // No list means this place has no external providers (e.g. residential points); nothing to watch.
         if (list) {
             _extProviderObserver = new MutationObserver(_applyExtProviderTitles);
@@ -3770,8 +3802,8 @@
                 // The search input is nested in two shadow roots:
                 // #search-autocomplete (shadow) → wz-text-input (shadow) → <input>
                 const autocomplete = document.querySelector(WME_DOM.searchAutocomplete);
-                const textInputEl = autocomplete?.shadowRoot?.querySelector('wz-text-input');
-                const searchEl = textInputEl?.shadowRoot?.querySelector('input');
+                const textInputEl = autocomplete?.shadowRoot?.querySelector(WME_DOM.searchTextInput);
+                const searchEl = textInputEl?.shadowRoot?.querySelector(WME_DOM.searchInput);
                 if (!searchEl) {
                     console.warn('[PIE] Search bar input not found inside #search-autocomplete shadow DOM');
                     return;
@@ -3799,14 +3831,14 @@
     async function AddMakePrimaryButtons(attempt) {
         if (!await hasPlaceSelected()) return;
         attempt = attempt || 1;
-        if ($('.alias-item').length === 0) {
+        if ($(WME_DOM.aliasItem).length === 0) {
             if (attempt <= 10)
                 setTimeout(pieSafe(async function () {
                     await AddMakePrimaryButtons(attempt + 1);
                 }), 100);
             return;
         }
-        $('.alias-item').each(function () {
+        $(WME_DOM.aliasItem).each(function () {
             var altItem = $(this);
             if (altItem.find('.makePrimary').length === 0) {
                 var $button = $('<wz-button>', { class: 'makePrimary alias-item-action', color: 'text', size: 'sm', type: 'button', title: I18n.t('pie.aliases.makePrimaryTitle') })
@@ -3814,7 +3846,7 @@
                 .click(pieSafe(async function () {
                     var venue = await getSelectedPlace();
                     if (!venue) return;
-                    var toPrimary = altItem.find('.alias-item-content').text().trim();
+                    var toPrimary = altItem.find(WME_DOM.aliasItemContent).text().trim();
                     var aliases = venue.aliases.filter(function (a) {
                         return a !== toPrimary;
                     });
