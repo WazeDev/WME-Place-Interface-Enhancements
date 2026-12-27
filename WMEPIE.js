@@ -1418,8 +1418,8 @@
             'box-shadow': '0 8px 32px rgba(0, 0, 0, 0.5)',
         });
         optDiv2.innerHTML =
-            '<div class="photoViewerOptionsOptionText"><div><span>Sort by</span></div><div><span>Sort order</span></div><div><span>Keep position after picture deletion</span></div><div><span>Show whitelisted Places</span></div></div>' +
-            '<div class="photoViewerOptionsOptionSetting"><div><select id="sortBy"><option value="sortbyname">Name</option><option value="sortbylockRank">Lock level</option><option value="sortbyImageCount">Image count</option></select></div><div><select id="sortOrder"><option value="sortAsc">Ascending</option><option value="sortDesc">Descending</option></select></div><div><span><input type="checkbox" id="photoViewerPreserveLayout"></span></div><div><span><input type="checkbox" id="photoViewerShowHiddenPlaces"></span></div></div>' +
+            '<div class="photoViewerOptionsOptionText"><div><span>Sort by</span></div><div><span>Sort order</span></div><div><span>Keep position after picture deletion</span></div><div><span>Show whitelisted Places</span></div><div><span>Show photo uploader</span></div><div><span>Show uploader on thumbnails</span></div></div>' +
+            '<div class="photoViewerOptionsOptionSetting"><div><select id="sortBy"><option value="sortbyname">Name</option><option value="sortbylockRank">Lock level</option><option value="sortbyImageCount">Image count</option></select></div><div><select id="sortOrder"><option value="sortAsc">Ascending</option><option value="sortDesc">Descending</option></select></div><div><span><input type="checkbox" id="photoViewerPreserveLayout"></span></div><div><span><input type="checkbox" id="photoViewerShowHiddenPlaces"></span></div><div><span><input type="checkbox" id="photoViewerShowUploader"></span></div><div><span><input type="checkbox" id="photoViewerThumbnailUploader"></span></div></div>' +
             '<div class="photoViewerOptionsFooter" style="margin-top:15px;"><button class="btn btn-primary" type="button" id="photoViewerSave">Save</button><button type="button" class="btn btn-default" id="photoViewerCancel">Cancel</button></div>';
         optDiv.appendChild(optDiv2);
 
@@ -1573,12 +1573,16 @@
         $('#sortOrder')[0].value = settings.sortOrder;
         setChecked('photoViewerPreserveLayout', settings.PhotoViewerPreserveLayout);
         setChecked('photoViewerShowHiddenPlaces', settings.PhotoViewerShowHiddenPlaces);
+        setChecked('photoViewerShowUploader', settings.PhotoViewerShowUploader);
+        setChecked('photoViewerThumbnailUploader', settings.PhotoViewerThumbnailUploader);
 
         $('#photoViewerSave').click(async function () {
             settings.sortBy = $('#sortBy')[0].value;
             settings.sortOrder = $('#sortOrder')[0].value;
             settings.PhotoViewerPreserveLayout = isChecked('photoViewerPreserveLayout');
             settings.PhotoViewerShowHiddenPlaces = isChecked('photoViewerShowHiddenPlaces');
+            settings.PhotoViewerShowUploader = isChecked('photoViewerShowUploader');
+            settings.PhotoViewerThumbnailUploader = isChecked('photoViewerThumbnailUploader');
             saveSettings();
             $(optDiv).css('display', 'none');
             Photos_scan();
@@ -1918,6 +1922,12 @@
                 }
                 picCount++;
                 imgDIV.appendChild(venueImg);
+                if (settings.PhotoViewerThumbnailUploader) {
+                    const attribution = document.createElement('div');
+                    $(attribution).css({ clear: 'both', color: 'white', 'text-align': 'center', 'font-size': '11px', padding: '3px' });
+                    renderPhotoUploader(attribution, venue.id, img.id);
+                    imgDIV.appendChild(attribution);
+                }
                 venueDiv.appendChild(imgDIV);
             }
             c++;
@@ -1962,6 +1972,42 @@
         return false;
     }
 
+    // The SDK does not yet expose photo creators. Read only the matching photo
+    // and user from WME's loaded legacy model; never infer from venue authorship.
+    function getPhotoUploader(venueId, photoId) {
+        try {
+            const images = W.model?.venues?.getObjectById?.(venueId)?.attributes?.images;
+            const photo = Array.isArray(images) && images.find(image => image.id === photoId);
+            if (!photo || photo.creatorUserId == null) return null;
+            const user = W.model?.users?.getObjectById?.(photo.creatorUserId)?.attributes;
+            const username = user?.userName ?? user?.username;
+            if (typeof username !== 'string' || !username.trim()) return null;
+            const rank = Number.isInteger(user.rank) && user.rank >= 0 ? user.rank + 1 : null;
+            return { username, rank };
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function renderPhotoUploader(container, venueId, photoId) {
+        container.textContent = '';
+        const uploader = getPhotoUploader(venueId, photoId);
+        if (!uploader) {
+            container.textContent = 'Uploader unavailable';
+            return;
+        }
+        container.appendChild(document.createTextNode('Uploaded by: '));
+        const link = document.createElement('a');
+        link.href = 'https://www.waze.com/user/editor/' + encodeURIComponent(uploader.username);
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.style.color = '#68c7ff';
+        link.style.textDecoration = 'underline';
+        link.textContent = uploader.username + (uploader.rank === null ? '' : ` (${uploader.rank})`);
+        link.addEventListener('click', event => event.stopPropagation());
+        container.appendChild(link);
+    }
+
     function Photos_zoom(venue, id, approved) {
         let zoom = document.createElement('div');
         let zoomPicIndex = null;
@@ -1985,6 +2031,12 @@
         let d = new Date(images[zoomPicIndex].creationDate);
         zoomDateDiv.innerHTML = `${d.toLocaleString()}`;
         zoom.appendChild(zoomDateDiv);
+        const zoomUploader = document.createElement('div');
+        $(zoomUploader).css({ 'text-align': 'center', position: 'relative', top: '30px', color: 'white', padding: '4px' });
+        if (settings.PhotoViewerShowUploader) {
+            renderPhotoUploader(zoomUploader, venue.id, id);
+            zoom.appendChild(zoomUploader);
+        }
 
         if (venue.images.length > 1) {
             let zoomNavDiv = document.createElement('div');
@@ -2002,24 +2054,28 @@
             DeleteImage(venue, id);
         });
 
-        $('#zoomPrev').click(async function () {
+        $('#zoomPrev').click(async function (event) {
+            event.preventDefault();
             if (zoomPicIndex > 0) {
                 zoomPicIndex--;
                 $('#zoomImage').attr('src', `https://venue-image.waze.com/thumbs/thumb700_${images[zoomPicIndex].id}`);
                 id = images[zoomPicIndex].id;
                 let d = new Date(images[zoomPicIndex].creationDate);
                 $('#zoomDate').text(d.toLocaleString());
+                if (settings.PhotoViewerShowUploader) renderPhotoUploader(zoomUploader, venue.id, id);
             }
             event.stopPropagation();
         });
 
-        $('#zoomNext').click(async function () {
+        $('#zoomNext').click(async function (event) {
+            event.preventDefault();
             if (zoomPicIndex < images.length - 1) {
                 zoomPicIndex++;
                 $('#zoomImage').attr('src', `https://venue-image.waze.com/thumbs/thumb700_${images[zoomPicIndex].id}`);
                 id = images[zoomPicIndex].id;
                 let d = new Date(images[zoomPicIndex].creationDate);
                 $('#zoomDate').text(d.toLocaleString());
+                if (settings.PhotoViewerShowUploader) renderPhotoUploader(zoomUploader, venue.id, id);
             }
             event.stopPropagation();
         });
@@ -3839,6 +3895,8 @@
             sortBy: 'sortbyname',
             sortOrder: 'sortAsc',
             PhotoViewerPreserveLayout: false,
+            PhotoViewerShowUploader: true,
+            PhotoViewerThumbnailUploader: false,
             HideShopAndServices: true,
             EnlargeGeoHandles: false,
             hidePlaceNamesWhenPlacesHidden: false,
@@ -3930,6 +3988,8 @@
                 sortOrder: settings.sortOrder,
                 PhotoViewerPreserveLayout: settings.PhotoViewerPreserveLayout,
                 PhotoViewerShowHiddenPlaces: settings.PhotoViewerShowHiddenPlaces,
+                PhotoViewerShowUploader: settings.PhotoViewerShowUploader,
+                PhotoViewerThumbnailUploader: settings.PhotoViewerThumbnailUploader,
                 HideShopAndServices: settings.HideShopAndServices,
                 EnlargeGeoHandles: settings.EnlargeGeoHandles,
                 hidePlaceNamesWhenPlacesHidden: settings.hidePlaceNamesWhenPlacesHidden,
