@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Place Interface Enhancements
 // @namespace    https://greasyfork.org/users/30701-justins83-waze
-// @version      2026.12.20.01
+// @version      2026.12.28.00
 // @description  Enhancements to various Place interfaces
 // @include      https://www.waze.com/editor*
 // @include      https://www.waze.com/*/editor*
@@ -45,12 +45,13 @@
 
     var settings = {};
     var resCategory = 'RESIDENTIAL';
-    var wazePL;
     let hoursparser;
     let GLE;
     let navPointManager = null;
     var catalog = [];
-    const updateMessage = 'Fix for hours parser not appearing';
+    const updateMessage = 'Converted WMEPIE to the WME SDK async API.<br><br>' +
+        'Restored the place category shortcut buttons above the Place name. Turn them on with "Show place category buttons above the name" in the PIE settings (off by default).<br><br>' +
+        'Fixed several SDK migration issues, including venue add and change events refreshing place labels.';
     var lastSelectedFeature;
     const SCRIPT_VERSION = GM_info.script.version.toString();
     const SCRIPT_NAME = GM_info.script.name;
@@ -89,6 +90,42 @@
         houseNumber:            '.house-number',          // RPP address — input lives in shadow root
         sidebarAlert:           'wz-alert.sidebar-alert', // openPUR review button (shadow → shadow)
         searchAutocomplete:     '#search-autocomplete',   // WME search bar (shadow → shadow → input)
+        // Place category shortcuts: row placement and the native category clear control
+        nameGroup:              '.form-group, .name-control',                          // group the shortcut row is inserted before
+        categoriesGroup:        'div.form-group[class*="categoriesControl--"]',       // WME category field (class suffix may change)
+        categoriesMultiSelect:  'wz-multi-select',                                    // inside categoriesGroup
+        categoriesRemoveAll:    'wz-button#remove-all-button.multi-select-chips-remove-all', // shadow-DOM host, slotted via wz-autocomplete
+        categoriesClearIcon:    'button.wz-button.clear-icon[type="button"]',         // inner button in categoriesRemoveAll's shadow root
+        // Sidebar and edit panel
+        editPanel:              '#edit-panel',
+        venueEditMoreInfo:      'div#venue-edit-more-info',
+        venueEditPhotos:        '#venue-edit-photos',
+        houseNumberField:       '.form-control.house-number', // RPP house-number input (light DOM)
+        houseNumberShadowInput: 'input',                      // input inside houseNumber's shadow root
+        urlInput:               'input[name="url"]',
+        externalProvidersList:  '.external-providers-list',
+        externalProviderContent:'.external-provider-content',
+        externalProviderItem:   'wz-list-item',
+        externalProviderUrl:    'a.url',
+        aliasItem:              '.alias-item',
+        aliasItemContent:       '.alias-item-content',
+        addressGroup:           '.form-group',
+        // Shortcuts, chat, layer switcher, permalink
+        shortcutsDialog:        '#shortcuts-dialog',
+        chatOverlay:            '#chat-overlay',
+        savePopover:            '.save-popover-container',
+        changesLogRegion:       '.changes-log-region',
+        mapLightboxContent:     '#map-lightbox > div',
+        layerGroupPlaces:       '#layer-switcher-group_places',
+        layerItemParking:       '#layer-switcher-item_parking_places',
+        layerItemResidential:   '#layer-switcher-item_residential_places',
+        layerItemVenues:        '#layer-switcher-item_venues',
+        // Shadow DOM and generated elements
+        sidebarAlertButton:     'wz-button',
+        sidebarAlertButtonInner:'button',
+        searchTextInput:        'wz-text-input',
+        searchInput:            'input',
+        olGeometryPointHandle:  'circle[id^="OpenLayers_Geometry_Point_"]', // OpenLayers output, used in injected CSS
     };
 
     const layerNames = {
@@ -186,11 +223,18 @@
         return { raw, combo };
     }
     /** Returns the WME localized display name for a venue category or subcategory ID, or null. */
-    function _getCategoryLocalizedName(catId) {
+    async function _getCategoryLocalizedName(catId) {
         if (!catId || catId === 'NONE') return null;
-        const sub = sdk.DataModel.Venues.getVenueSubCategories().find((s) => s.subCategoryId === catId);
+        const [subs, mains] = await _getCategoryLists();
+        const sub = subs.find((s) => s.subCategoryId === catId);
         if (sub) return sub.localizedName;
-        return sdk.DataModel.Venues.getVenueMainCategories().find((m) => m.id === catId)?.localizedName ?? null;
+        return mains.find((m) => m.id === catId)?.localizedName ?? null;
+    }
+    /** Fetches the SDK category lists once per session; a failed fetch is retried on the next call. */
+    let _categoryListsPromise = null;
+    function _getCategoryLists() {
+        return (_categoryListsPromise ??= Promise.all([sdk.DataModel.Venues.getVenueSubCategories(), sdk.DataModel.Venues.getVenueMainCategories()])
+            .catch((e) => { _categoryListsPromise = null; throw e; }));
     }
 
     /**
@@ -198,18 +242,25 @@
    * selected category, preserving the user's existing key binding. Also updates the
    * key badge span in the Quick-Create Shortcuts UI.
    */
-    function _refreshItemShortcut(itemNum) {
+    async function _refreshItemShortcut(itemNum) {
         const shortcutId = `CreateItem${itemNum}Shortcut`;
         const cat = settings.NewPlacesList[itemNum - 1];
-        const catName = _getCategoryLocalizedName(cat);
+        const catName = await _getCategoryLocalizedName(cat);
         const description = catName ? `${I18n.t('pie.prefs.CreateShortcut')} ${catName}` : `${I18n.t('pie.prefs.CreateShortcut')} ${I18n.t('pie.prefs.Item')} ${itemNum}`;
         // Clear the key when no category is assigned; otherwise normalize whatever the SDK currently holds
-        const sdkKey = sdk.Shortcuts.getAllShortcuts().find((s) => s.shortcutId === shortcutId)?.shortcutKeys;
+        const sdkKey = (await sdk.Shortcuts.getAllShortcuts()).find((s) => s.shortcutId === shortcutId)?.shortcutKeys;
         const normalized = !cat || cat === 'NONE' ? { raw: null, combo: null } : _normalizeShortcut(sdkKey);
         settings[shortcutId] = normalized;
-        if (sdk.Shortcuts.isShortcutRegistered({ shortcutId })) sdk.Shortcuts.deleteShortcut({ shortcutId });
+        if (await sdk.Shortcuts.isShortcutRegistered({ shortcutId })) await sdk.Shortcuts.deleteShortcut({ shortcutId });
+        // Same conflict check as init: a key already held is registered unbound and its saved value cleared.
+        let keys = normalized.combo;
+        if (keys && (await sdk.Shortcuts.areShortcutKeysInUse({ shortcutKeys: keys }))) {
+            console.warn(`PIE: Shortcut keys ${keys} for ${shortcutId} are already in use; registering unbound.`);
+            settings[shortcutId] = { raw: null, combo: null };
+            keys = null;
+        }
         try {
-            sdk.Shortcuts.createShortcut({ shortcutId, description, callback: () => PlaceMenuShortcut(itemNum), shortcutKeys: normalized.combo });
+            await sdk.Shortcuts.createShortcut({ shortcutId, description, callback: afterShortcutFires(async () => await PlaceMenuShortcut(itemNum)), shortcutKeys: keys });
         } catch (ex) {
             console.error(`PIE: Unable to re-register shortcut ${shortcutId}: ${ex}`);
         }
@@ -265,6 +316,7 @@
     ];
 
     const sdk = await bootstrap({
+        mode: 'async',
         scriptName: SCRIPT_NAME,
         scriptUpdateMonitor: {
             downloadUrl: DOWNLOAD_URL,
@@ -281,14 +333,50 @@
         19, // RUNWAY_TAXIWAY
     ]);
 
+    // Category shortcut row state. Declared before `await init(sdk)` so init never reads them in the TDZ.
+    let _pieCategoryBuildSerial = 0;     // bumped per rebuild; a superseded async rebuild stops before touching the DOM
+    let _pieCategoryActionSerial = 0;    // bumped per user action; stale post-replace verification bails out
+    let _pieCategoryRefreshTimer = null;
+    let _piePendingCategoryClear = null; // { venueId, originalCategories } set after a native Clear
+    let _pieCategorySpritePromise = null;
+
+    // Wraps an async handler so a rejection is logged, not left as an unhandled promise error.
+    // Memoized: the same handler always maps to the same wrapper, so Events.off() still matches.
+    const _pieSafeWrappers = new WeakMap();
+    function pieSafe(fn) {
+        if (!_pieSafeWrappers.has(fn)) {
+            _pieSafeWrappers.set(fn, function (...args) {
+                try {
+                    const result = fn.apply(this, args);
+                    if (result && typeof result.catch === 'function') result.catch((e) => console.error('PIE:', e));
+                } catch (e) {
+                    console.error('PIE:', e);
+                }
+            });
+        }
+        return _pieSafeWrappers.get(fn);
+    }
+
+    // Style predicates run synchronously inside WME's renderer, so they read this cache instead of awaiting the SDK.
+    // Refreshed before each layer redraw and on map move end while a place filter or hide-area is active.
+    const _venueStyleCache = new Map(); // String(venueId) -> { isPolygon, name }
+    async function refreshVenueStyleCache() {
+        const venues = await sdk.DataModel.Venues.getAll();
+        _venueStyleCache.clear();
+        for (const v of venues) _venueStyleCache.set(String(v.id), { isPolygon: v.geometry?.type === 'Polygon', name: v.name || '' });
+    }
+
+    // Set by gatherShortcutsFromSdk when SDK shortcut keys differ from settings; cleared by persistShortcutsIfChanged.
+    let _shortcutsDirty = false;
+
     const eventHandlers = {}; // Store handlers for this feature
     let _extProviderObserver = null;
 
     await init(sdk);
 
-    function safeGetSelection() {
+    async function safeGetSelection() {
         try {
-            return sdk.Editing.getSelection();
+            return await sdk.Editing.getSelection();
         } catch (e) {
             // sdk.Editing.getSelection() throws WMEError for types it doesn't support
             // (e.g. 'googlePlace'). Treat as no-selection.
@@ -296,21 +384,26 @@
         }
     }
 
-    function getSelectedFeatures() {
-        const sel = safeGetSelection();
+    async function getSelectedFeatures() {
+        const sel = await safeGetSelection();
         if (!sel || sel.objectType !== 'venue' || !sel.ids?.length) return [];
-        return sel.ids.map((id) => sdk.DataModel.Venues.getById({ venueId: id })).filter(Boolean);
+        const venues = [];
+        for (const id of sel.ids) {
+            const venue = await sdk.DataModel.Venues.getById({ venueId: id });
+            if (venue) venues.push(venue);
+        }
+        return venues;
     }
 
-    function hasPlaceSelected() {
-        const sel = safeGetSelection();
+    async function hasPlaceSelected() {
+        const sel = await safeGetSelection();
         return !!(sel && sel.objectType === 'venue' && sel.ids?.length);
     }
 
-    function getSelectedPlace() {
-        const sel = safeGetSelection();
+    async function getSelectedPlace() {
+        const sel = await safeGetSelection();
         if (!sel || sel.objectType !== 'venue' || !sel.ids?.length) return null;
-        return sdk.DataModel.Venues.getById({ venueId: sel.ids[0] });
+        return await sdk.DataModel.Venues.getById({ venueId: sel.ids[0] });
     }
 
     // SDK Venue Helper Functions (replace WazeWrap methods)
@@ -322,11 +415,11 @@
         return venue && venue.categories && venue.categories.includes('PARKING_LOT');
     }
 
-    function isInMapExtent(geometry) {
-        // Check if a GeoJSON geometry is within the current map extent
+    async function isInMapExtent(geometry, extent) {
+        // Check if a GeoJSON geometry is within the current map extent (pass a prefetched extent to skip the SDK call)
         if (!geometry || !geometry.coordinates) return false;
 
-        const extent = sdk.Map.getMapExtent(); // [left, bottom, right, top]
+        extent ??= await sdk.Map.getMapExtent(); // [left, bottom, right, top]
         if (!extent || extent.length < 4) return false;
 
         const [left, bottom, right, top] = extent;
@@ -361,8 +454,7 @@
      * Optionally skips parking lot roads (type 20) and/or private roads (type 17).
      * All non-drivable road types are always skipped.
      *
-     * Note: Made synchronous in PR #31 for better performance. Previously async but never
-     * actually performed async operations - removed unnecessary await overhead.
+     * Async: the SDK segment and street reads are awaited, so this returns a Promise.
      *
      * @param {Object} pointGeoJSON - WGS84 GeoJSON Point geometry {type:'Point', coordinates:[lon,lat]}
      * @param {boolean} [skipPLR=false] - If true, skip parking lot roads (roadType 20)
@@ -370,7 +462,7 @@
      * @param {Object} [sdkInstance=sdk] - SDK instance to use (defaults to global sdk, allows dependency injection for testing)
      * @returns {Object|null} { closestPoint: WGS84 GeoJSON Point geometry, segment: SDK Segment } or null if no segments found
      */
-    function findClosestSegmentTurf(pointGeoJSON, skipPLR = false, skipPrivate = false, sdkInstance = sdk) {
+    async function findClosestSegmentTurf(pointGeoJSON, skipPLR = false, skipPrivate = false, sdkInstance = sdk) {
         try {
             if (!pointGeoJSON || !pointGeoJSON.coordinates) return null;
 
@@ -380,30 +472,30 @@
             let nearestPt = null;
             let closestSegment = null;
 
-            for (const seg of sdkInstance.DataModel.Segments.getAll()) {
+            for (const seg of await sdkInstance.DataModel.Segments.getAll()) {
                 if (!seg.geometry || seg.geometry.type !== 'LineString') continue;
                 const rt = seg.roadType;
                 if (_SKIP_ROAD_TYPES.has(rt)) continue; // always skip non-drivable
                 if (skipPLR && rt === 20 /* PARKING_LOT_ROAD */) continue;
-                if (skipPrivate && rt === 17 /* PRIVATE_ROAD */){
-
-                    const segment = sdkInstance.DataModel.Segments.getById({ segmentId: seg.id });
-                    const street  = sdkInstance.DataModel.Streets.getById({ streetId: segment.primaryStreetId });
-                    if(street?.name === null || street?.name == "")
-                        continue;
-                }
-
                 // Cheap pre-pass: skip if even the minimum line distance >= current best
                 const approxDist = turf.pointToLineDistance(searchPoint, seg.geometry, { units: 'kilometers' });
                 if (approxDist >= minDistance) continue;
 
                 // Only run expensive nearestPointOnLine on segments that can beat the current best
                 const nearest = turf.nearestPointOnLine(seg.geometry, searchPoint);
-                if (nearest.properties.dist < minDistance) {
-                    minDistance = nearest.properties.dist;
-                    nearestPt = nearest;
-                    closestSegment = seg;
+                if (nearest.properties.dist >= minDistance) continue;
+
+                // Private-road name check (SDK awaits) only for a segment that would become the closest
+                if (skipPrivate && rt === 17 /* PRIVATE_ROAD */) {
+                    const segment = await sdkInstance.DataModel.Segments.getById({ segmentId: seg.id });
+                    if (!segment) continue; // segment vanished between getAll and getById
+                    const street = await sdkInstance.DataModel.Streets.getById({ streetId: segment.primaryStreetId });
+                    if (street?.name === null || street?.name == "") continue;
                 }
+
+                minDistance = nearest.properties.dist;
+                nearestPt = nearest;
+                closestSegment = seg;
             }
 
             if (!closestSegment || !nearestPt) return null;
@@ -422,7 +514,7 @@
     }
 
     async function init(sdk) {
-        loadTranslations();
+        await loadTranslations();
 
         GLE = new SDKGoogleLinkEnhancer(sdk, turf, { layerName: layerNames.closedPlaces });
         hoursparser = new HoursParser();
@@ -451,6 +543,7 @@
                 `<div id="divShowAreaPlaceSize" class="pie-toggle-row"><span class="pie-toggle-label">${I18n.t('pie.prefs.ShowAreaPlaceSize')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbShowAreaPlaceSize" class="pieSettingsCheckbox"><span class="pie-slider"></span></label></div>`,
                 `<div id="divShowAreaPlaceSizeImperial" class="pie-toggle-row pie-sub-row"><span class="pie-toggle-label">${I18n.t('pie.prefs.ShowImperial')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbShowAreaPlaceSizeImperial" class="pieSettingsCheckbox" disabled><span class="pie-slider"></span></label></div>`,
                 `<div id="divShowAreaPlaceSizeMetric" class="pie-toggle-row pie-sub-row"><span class="pie-toggle-label">${I18n.t('pie.prefs.ShowMetric')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbShowAreaPlaceSizeMetric" class="pieSettingsCheckbox" disabled><span class="pie-slider"></span></label></div>`,
+                `<div id="divAddPlaceCategoriesButtons" class="pie-toggle-row"><span class="pie-toggle-label">${I18n.t('pie.prefs.ShowPlaceCategoryButtons')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbAddPlaceCategoriesButtons" class="pieSettingsCheckbox"><span class="pie-slider"></span></label></div>`,
                 `<div id="divShowPlaceLocatorCrosshair" class="pie-toggle-row" title="${I18n.t('pie.prefs.ShowPlaceLocatorCrosshairTitle')}"><span class="pie-toggle-label">${I18n.t('pie.prefs.ShowPlaceLocatorCrosshair')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbShowPlaceLocatorCrosshair" class="pieSettingsCheckbox"><span class="pie-slider"></span></label></div>`,
                 `<div class="pie-toggle-row pie-sub-row"><span class="pie-toggle-label">${I18n.t('pie.prefs.ProdPL')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbPlaceLocatorCrosshairProdPL" class="pieSettingsCheckbox"><span class="pie-slider"></span></label></div>`,
                 `<div class="pie-toggle-row pie-sub-row" title="${I18n.t('pie.prefs.ZoomTitle')}"><span class="pie-toggle-label">${I18n.t('pie.prefs.Zoom')}</span><select id="piePlaceZoom" class="pie-select"><option value="22">22</option><option value="21">21</option><option value="20">20</option><option value="19">19</option><option value="18">18</option><option value="17">17</option><option value="16">16</option><option value="15">15</option><option value="14">14</option><option value="13">13</option><option value="12">12</option></select></div>`,
@@ -471,7 +564,7 @@
                 `<div id="divUseCityFromClosestSeg" class="pie-toggle-row" title="${I18n.t('pie.prefs.UseCityFromClosestSegmentTitle')}"><span class="pie-toggle-label">${I18n.t('pie.prefs.UseCityFromClosestSegment')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbUseCityFromClosestSeg" class="pieSettingsCheckbox"><span class="pie-slider"></span></label></div>`,
                 `<div id="divUseAltCity" class="pie-toggle-row pie-sub-row" title="${I18n.t('pie.prefs.ClosestSegmentAltCityTitle')}"><span class="pie-toggle-label">${I18n.t('pie.prefs.ClosestSegmentAltCity')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbUseAltCity" class="pieSettingsCheckbox"><span class="pie-slider"></span></label></div>`,
                 `<div id="divSkipPLR" class="pie-toggle-row" title="${I18n.t('pie.prefs.ClosestSegmentIgnorePLRUnnamedPRTitle')}"><span class="pie-toggle-label">${I18n.t('pie.prefs.ClosestSegmentIgnorePLRUnnamedPR')}</span><label class="pie-toggle-switch"><input type="checkbox" id="_cbSkipPLR" class="pieSettingsCheckbox"><span class="pie-slider"></span></label></div>`,
-                `<div id="divDefaultLockLevel" class="pie-toggle-row" title="${I18n.t('pie.prefs.LockLevelTitle')}"><span class="pie-toggle-label">${I18n.t('pie.prefs.LockLevel')}</span><select id="pieDefaultLockLevel" class="pie-select">${buildLockLevelsList()}</select></div>`,
+                `<div id="divDefaultLockLevel" class="pie-toggle-row" title="${I18n.t('pie.prefs.LockLevelTitle')}"><span class="pie-toggle-label">${I18n.t('pie.prefs.LockLevel')}</span><select id="pieDefaultLockLevel" class="pie-select">${await buildLockLevelsList()}</select></div>`,
                 `</div></div>`,
 
                 // --- Section 4: Map Features ---
@@ -508,18 +601,18 @@
                 `<div class="pie-section-body">`,
                 `<div class="pie-section-subtitle">${I18n.t('pie.prefs.PlaceMenuCustomizationSubtitle')}</div>`,
                 `<div class="pie-quick-create-list">`,
-                buildItemOption(1),
-                buildItemOption(2),
-                buildItemOption(3),
-                buildItemOption(4),
-                buildItemOption(5),
-                buildItemOption(6),
-                buildItemOption(7),
-                buildItemOption(8),
-                buildItemOption(9),
-                buildItemOption(10),
-                buildItemOption(11),
-                buildItemOption(12),
+                await buildItemOption(1),
+                await buildItemOption(2),
+                await buildItemOption(3),
+                await buildItemOption(4),
+                await buildItemOption(5),
+                await buildItemOption(6),
+                await buildItemOption(7),
+                await buildItemOption(8),
+                await buildItemOption(9),
+                await buildItemOption(10),
+                await buildItemOption(11),
+                await buildItemOption(12),
                 `</div>`,
                 `</div></div>`,
             ].join(''),
@@ -528,11 +621,11 @@
         //Load settings
         await loadSettings();
 
-        sdk.Map.addLayer({ layerName: 'PIEPlaceNameLayer', displayInLayerSwitcher: false, uniqueName: '__PIEPlaceNameLayer', styleRules: _sdkStyleRules, styleContext: _sdkStyleContext });
-        sdk.Map.setLayerVisibility({ layerName: 'PIEPlaceNameLayer', visibility: true });
+        await sdk.Map.addLayer({ layerName: 'PIEPlaceNameLayer', displayInLayerSwitcher: false, uniqueName: '__PIEPlaceNameLayer', styleRules: _sdkStyleRules, styleContext: _sdkStyleContext });
+        await sdk.Map.setLayerVisibility({ layerName: 'PIEPlaceNameLayer', visibility: true });
 
-        sdk.Map.addLayer({ layerName: _PIE_SHOW_STOP_POINTS_LAYER, displayInLayerSwitcher: false, uniqueName: '__PIEShowStopPointsLayer', styleRules: _sdkStyleRules, styleContext: _sdkStyleContext });
-        sdk.Map.addLayer({ layerName: _PIE_CLOSEST_SEGMENT_LAYER, displayInLayerSwitcher: false, uniqueName: '__PIEClosesetSegmentLayer', styleRules: _sdkStyleRules, styleContext: _sdkStyleContext });
+        await sdk.Map.addLayer({ layerName: _PIE_SHOW_STOP_POINTS_LAYER, displayInLayerSwitcher: false, uniqueName: '__PIEShowStopPointsLayer', styleRules: _sdkStyleRules, styleContext: _sdkStyleContext });
+        await sdk.Map.addLayer({ layerName: _PIE_CLOSEST_SEGMENT_LAYER, displayInLayerSwitcher: false, uniqueName: '__PIEClosesetSegmentLayer', styleRules: _sdkStyleRules, styleContext: _sdkStyleContext });
 
         //***** Set Google Link Enhancer translations *****
         GLE.strings.permClosedPlace = I18n.t('pie.GLE.closedPlace');
@@ -549,10 +642,10 @@
         tabLabel.innerText = 'PIE';
         tabPane.classList.add('wme-pie-panel');
         tabPane.innerHTML = $section.html();
-        init2();
+        await init2();
     }
 
-    function init2() {
+    async function init2() {
         /**
          * NavPointManager - Caches venue navigation points to avoid expensive recalculation
          *
@@ -670,11 +763,11 @@
              * @param {Object} venue - SDK Venue object
              * @return {Object|null} WGS84 GeoJSON Point geometry of the on-segment nav point, or null if it cannot be calculated
              */
-            calculateVenueOnSegmentNavPoint(venue) {
+            async calculateVenueOnSegmentNavPoint(venue) {
                 if (!venue || !venue.id || !venue.geometry) return null;
 
                 const navPoint = this.getVenueRawNavPoint(venue);
-                const closestSeg = findClosestSegmentTurf(navPoint, false, false, this.sdk);
+                const closestSeg = await findClosestSegmentTurf(navPoint, false, false, this.sdk);
                 if (!closestSeg || !closestSeg.closestPoint) return null;
 
                 this.navPoints.set(this.getNavPointKey(venue), closestSeg.closestPoint);
@@ -686,11 +779,11 @@
              * @param {Object} venue - SDK Venue object
              * @returns {Object|null} WGS84 GeoJSON Point geometry or null if it cannot be determined
              */
-            getVenueOnSegmentNavPoint(venue) {
+            async getVenueOnSegmentNavPoint(venue) {
                 if (!venue || !venue.id) return null;
                 const venueKey = this.getNavPointKey(venue);
                 if (!this.navPoints.has(venueKey)) {
-                    return this.calculateVenueOnSegmentNavPoint(venue);
+                    return await this.calculateVenueOnSegmentNavPoint(venue);
                 }
 
                 return this.navPoints.get(venueKey);
@@ -734,7 +827,7 @@
         sdk.Events.trackLayerEvents({ layerName: 'venues' });
 
         // Place filter + hide-area-places — rules installed once, controlled by module flags + redrawLayer
-        sdk.Map.addStyleRuleToLayer({
+        await sdk.Map.addStyleRuleToLayer({
             layerName: 'venues',
             styleRules: [
                 {
@@ -742,8 +835,7 @@
                     predicate: (properties) => {
                         if (!pieHideAreaEnabled) return false;
                         if (!properties.id) return false;
-                        const venue = sdk.DataModel.Venues.getById({ venueId: String(properties.id) });
-                        return venue?.geometry.type === 'Polygon';
+                        return _venueStyleCache.get(String(properties.id))?.isPolygon === true;
                     },
                     style: { display: 'none' },
                 },
@@ -752,9 +844,9 @@
                     predicate: (properties) => {
                         if (!pieFilterRegex) return false;
                         if (!properties.id) return false;
-                        const venue = sdk.DataModel.Venues.getById({ venueId: String(properties.id) });
+                        const venue = _venueStyleCache.get(String(properties.id));
                         if (!venue) return false;
-                        const matches = pieFilterRegex.test(venue.name || '');
+                        const matches = pieFilterRegex.test(venue.name);
                         return pieFilterHideMode ? matches : !matches;
                     },
                     style: { display: 'none' },
@@ -768,10 +860,10 @@
         initColorPicker();
 
         //Set up event handlers
-        $('#_cbShowAreaPlaceSize').change(async function () {
+        $('#_cbShowAreaPlaceSize').change(pieSafe(async function () {
             if (this.checked) {
-                attachPlaceSizeHandlers();
-                updatePlaceSizeDisplay();
+                await attachPlaceSizeHandlers();
+                await updatePlaceSizeDisplay();
                 $('#_cbShowAreaPlaceSizeImperial')[0].disabled = false;
                 $('#_cbShowAreaPlaceSizeMetric')[0].disabled = false;
             } else {
@@ -780,70 +872,77 @@
                 $('#_cbShowAreaPlaceSizeImperial')[0].disabled = true;
                 $('#_cbShowAreaPlaceSizeMetric')[0].disabled = true;
             }
-        });
+        }));
 
-        $('#_cbShowPlaceNames').change(async function () {
-            sdk.Map.setLayerVisibility({ layerName: 'PIEPlaceNameLayer', visibility: this.checked });
+        $('#_cbShowPlaceNames').change(pieSafe(async function () {
+            await sdk.Map.setLayerVisibility({ layerName: 'PIEPlaceNameLayer', visibility: this.checked });
             $('#_cbShowPlaceNamesPoint')[0].disabled = !this.checked;
             $('#_cbShowPlaceNamesArea')[0].disabled = !this.checked;
             $('#_cbShowPlaceNamesPLA')[0].disabled = !this.checked;
             $('#_cbShowPlaceNamesLock')[0].disabled = !this.checked;
             $('#_cbhidePlaceNamesWhenPlacesHidden')[0].disabled = !this.checked;
 
-            DisplayPlaceNames();
-        });
+            await DisplayPlaceNames();
+        }));
 
-        $('[id^="_cbShowPlaceNames"]').change(async function () {
-            DisplayPlaceNames();
-        });
+        // Excludes #_cbShowPlaceNames, which already has its own handler above; matching it here ran DisplayPlaceNames twice.
+        $('[id^="_cbShowPlaceNames"]').not('#_cbShowPlaceNames').change(pieSafe(async function () {
+            await DisplayPlaceNames();
+        }));
 
-        $('#_cbhidePlaceNamesWhenPlacesHidden').change(async function () {
-            DisplayPlaceNames();
-        });
+        $('#_cbhidePlaceNamesWhenPlacesHidden').change(pieSafe(async function () {
+            await DisplayPlaceNames();
+        }));
 
         $('#_cbShowExternalProviderTooltip').change(function () {
-            if (this.checked) registerEvents(ShowExternalProviderTooltip);
-            else unregisterEvents(ShowExternalProviderTooltip);
+            if (this.checked) registerEvents(pieSafe(ShowExternalProviderTooltip));
+            else unregisterEvents(pieSafe(ShowExternalProviderTooltip));
         });
 
-        $('#_cbShowPlaceLocatorCrosshair').change(async function () {
-            if (this.checked) registerEvents(ShowPlaceLocatorCrosshair);
-            else unregisterEvents(ShowPlaceLocatorCrosshair);
-        });
+        $('#_cbShowPlaceLocatorCrosshair').change(pieSafe(async function () {
+            if (this.checked) registerEvents(pieSafe(ShowPlaceLocatorCrosshair));
+            else unregisterEvents(pieSafe(ShowPlaceLocatorCrosshair));
+        }));
 
-        $('#_cbShowCopyPlaceButton').change(async function () {
-            if (this.checked) registerEvents(ShowCopyPlaceButton);
-            else unregisterEvents(ShowCopyPlaceButton);
-        });
+        $('#_cbAddPlaceCategoriesButtons').change(pieSafe(async function () {
+            settings.AddPlaceCategoriesButtons = this.checked;
+            saveSettings();
+            scheduleCategoryButtons();
+        }));
 
-        $('#_cbShowSearchButton').change(async function () {
-            if (this.checked) registerEvents(ShowSearchButton);
-            else unregisterEvents(ShowSearchButton);
-        });
+        $('#_cbShowCopyPlaceButton').change(pieSafe(async function () {
+            if (this.checked) registerEvents(pieSafe(ShowCopyPlaceButton));
+            else unregisterEvents(pieSafe(ShowCopyPlaceButton));
+        }));
 
-        $('#_cbClearDescription').change(async function () {
+        $('#_cbShowSearchButton').change(pieSafe(async function () {
+            if (this.checked) registerEvents(pieSafe(ShowSearchButton));
+            else unregisterEvents(pieSafe(ShowSearchButton));
+        }));
+
+        $('#_cbClearDescription').change(pieSafe(async function () {
             if (this.checked) registerEvents(ShowClearDescription);
             else unregisterEvents(ShowClearDescription);
-        });
+        }));
 
         // Create wrapper handlers that track enable/disable state
         const navPointHandlers = {};
         const closestSegmentHandlers = {};
         const purHandlers = {};
 
-        $('#_cbShowNavPointClosestSegmentOnHover').change(async function () {
+        $('#_cbShowNavPointClosestSegmentOnHover').change(pieSafe(async function () {
             if (this.checked) {
-                navPointHandlers.mouseenter = ({ featureId, layerName }) => {
+                navPointHandlers.mouseenter = pieSafe(async ({ featureId, layerName }) => {
                     if (layerName !== 'venues') return;
-                    const venue = sdk.DataModel.Venues.getById({ venueId: featureId });
+                    const venue = await sdk.DataModel.Venues.getById({ venueId: featureId });
                     if (!venue) return;
-                    sdk.Map.removeAllFeaturesFromLayer({ layerName: _PIE_SHOW_STOP_POINTS_LAYER });
-                    drawNavPointClosestSegmentLines(venue);
-                };
-                navPointHandlers.mouseleave = ({ layerName }) => {
+                    await sdk.Map.removeAllFeaturesFromLayer({ layerName: _PIE_SHOW_STOP_POINTS_LAYER });
+                    await drawNavPointClosestSegmentLines(venue);
+                });
+                navPointHandlers.mouseleave = pieSafe(async ({ layerName }) => {
                     if (layerName !== 'venues') return;
-                    sdk.Map.removeAllFeaturesFromLayer({ layerName: _PIE_SHOW_STOP_POINTS_LAYER });
-                };
+                    await sdk.Map.removeAllFeaturesFromLayer({ layerName: _PIE_SHOW_STOP_POINTS_LAYER });
+                });
                 sdk.Events.on({ eventName: 'wme-layer-feature-mouse-enter', eventHandler: navPointHandlers.mouseenter });
                 sdk.Events.on({ eventName: 'wme-layer-feature-mouse-leave', eventHandler: navPointHandlers.mouseleave });
             } else {
@@ -855,15 +954,15 @@
                     sdk.Events.off({ eventName: 'wme-layer-feature-mouse-leave', eventHandler: navPointHandlers.mouseleave });
                     delete navPointHandlers.mouseleave;
                 }
-                sdk.Map.removeAllFeaturesFromLayer({ layerName: _PIE_SHOW_STOP_POINTS_LAYER });
+                await sdk.Map.removeAllFeaturesFromLayer({ layerName: _PIE_SHOW_STOP_POINTS_LAYER });
             }
-        });
+        }));
 
-        $('#_cbShowClosestSegmentSelected').change(async function () {
+        $('#_cbShowClosestSegmentSelected').change(pieSafe(async function () {
             if (this.checked) {
-                closestSegmentHandlers.undo = () => checkSelection();
-                closestSegmentHandlers.afterEdit = () => checkSelection();
-                closestSegmentHandlers.selection = () => checkSelection();
+                closestSegmentHandlers.undo = pieSafe(async () => await checkSelection());
+                closestSegmentHandlers.afterEdit = pieSafe(async () => await checkSelection());
+                closestSegmentHandlers.selection = pieSafe(async () => await checkSelection());
 
                 sdk.Events.on({
                     eventName: 'wme-after-undo',
@@ -879,9 +978,9 @@
                 });
                 sdk.Events.on({
                     eventName: 'wme-data-model-objects-changed',
-                    eventHandler: ({ dataModelName, objectIds }) => {
-                        if (dataModelName === 'venues') ObjectsChanged();
-                    },
+                    eventHandler: pieSafe(async ({ dataModelName, objectIds }) => {
+                        if (dataModelName === 'venues') await ObjectsChanged();
+                    }),
                 });
             } else {
                 if (closestSegmentHandlers.undo) {
@@ -907,11 +1006,11 @@
                 delete closestSegmentHandlers.afterEdit;
                 delete closestSegmentHandlers.selection;
             }
-        });
+        }));
 
-        $('#_cbOpenPUR').change(async function () {
+        $('#_cbOpenPUR').change(pieSafe(async function () {
             if (this.checked) {
-                purHandlers.selection = () => openPUR();
+                purHandlers.selection = pieSafe(async () => await openPUR());
                 sdk.Events.on({
                     eventName: 'wme-selection-changed',
                     eventHandler: purHandlers.selection,
@@ -923,23 +1022,23 @@
                 });
                 delete purHandlers.selection;
             }
-        });
+        }));
 
-        $('#_cbEnableGLE').change(async function () {
+        $('#_cbEnableGLE').change(pieSafe(async function () {
             if (this.checked) GLE.enable();
             else GLE.disable();
             $('#_cbGLEShowTempClosed')[0].disabled = !this.checked;
-        });
+        }));
 
-        $('#_cbGLEShowTempClosed').change(async function () {
+        $('#_cbGLEShowTempClosed').change(pieSafe(async function () {
             const checked = this.checked;
             // Keep the "PIE - Highlight closed Places" Map Layers entry in sync.
             // The SDK has no setter for custom layer checkboxes, so remove+re-add is the workaround.
             //sdk.LayerSwitcher.removeLayerCheckbox({ name: layerNames.closedPlaces });
             //sdk.LayerSwitcher.addLayerCheckbox({ name: layerNames.closedPlaces, isChecked: checked });
-            sdk.LayerSwitcher.setLayerCheckboxChecked({name: layerNames.closedPlaces, isChecked: checked});
+            await sdk.LayerSwitcher.setLayerCheckboxChecked({name: layerNames.closedPlaces, isChecked: checked});
             GLE.showTempClosedPOIs = checked;
-        });
+        }));
 
         // Keep the PIE "Highlight closed Places" checkbox in sync when the user
         // toggles the "PIE - Highlight closed Places" entry in WME's Map Layers panel directly.
@@ -954,35 +1053,36 @@
             },
         });
 
-        $('#_cbEnablePhotoViewer').change(async function () {
+        $('#_cbEnablePhotoViewer').change(pieSafe(async function () {
             if (this.checked) {
                 $('#launchDiv').addClass('pv-visible');
             } else {
                 hide_visio();
                 $('#launchDiv').removeClass('pv-visible');
             }
-        });
+        }));
 
-        $('#_cbEnlargeGeoHandles').change(async function () {
+        $('#_cbEnlargeGeoHandles').change(pieSafe(async function () {
             if (this.checked) changeGeoHandleStyle(8);
             else changeGeoHandleStyle(6);
-        });
+        }));
 
-        $('#_cbGeometryMods').change(async function () {
+        $('#_cbGeometryMods').change(pieSafe(async function () {
             if (this.checked) {
-                registerEvents(InsertGeometryMods);
-                InsertGeometryMods();
+                registerEvents(pieSafe(InsertGeometryMods));
+                await InsertGeometryMods();
             } else {
-                unregisterEvents(InsertGeometryMods);
+                unregisterEvents(pieSafe(InsertGeometryMods));
                 $('#pieGeometryMods').remove();
             }
-        });
+        }));
 
         //Load settings to interface
         setChecked('_cbShowAreaPlaceSize', settings.ShowAreaPlaceSize);
         setChecked('_cbShowAreaPlaceSizeImperial', settings.ShowAreaPlaceSizeImperial);
         setChecked('_cbShowAreaPlaceSizeMetric', settings.ShowAreaPlaceSizeMetric);
         setChecked('_cbShowLockButtonsRPP', settings.ShowLockButtonsRPP);
+        setChecked('_cbAddPlaceCategoriesButtons', settings.AddPlaceCategoriesButtons);
         setChecked('_cbEditRPPAfterCreated', settings.EditRPPAfterCreated);
         setChecked('_cbUseStreetFromClosestSeg', settings.UseStreetFromClosestSeg);
         setChecked('_cbUseCityFromClosestSeg', settings.UseCityFromClosestSeg);
@@ -1027,17 +1127,17 @@
         $('#pieSimplifyFactor')[0].value = settings.SimplifyFactor;
 
         if (settings.ShowNavPointClosestSegmentOnHover) {
-            navPointHandlers.mouseenter = ({ featureId, layerName }) => {
+            navPointHandlers.mouseenter = pieSafe(async ({ featureId, layerName }) => {
                 if (layerName !== 'venues') return;
-                const venue = sdk.DataModel.Venues.getById({ venueId: featureId });
+                const venue = await sdk.DataModel.Venues.getById({ venueId: featureId });
                 if (!venue) return;
-                sdk.Map.removeAllFeaturesFromLayer({ layerName: _PIE_SHOW_STOP_POINTS_LAYER });
-                drawNavPointClosestSegmentLines(venue);
-            };
-            navPointHandlers.mouseleave = ({ layerName }) => {
+                await sdk.Map.removeAllFeaturesFromLayer({ layerName: _PIE_SHOW_STOP_POINTS_LAYER });
+                await drawNavPointClosestSegmentLines(venue);
+            });
+            navPointHandlers.mouseleave = pieSafe(async ({ layerName }) => {
                 if (layerName !== 'venues') return;
-                sdk.Map.removeAllFeaturesFromLayer({ layerName: _PIE_SHOW_STOP_POINTS_LAYER });
-            };
+                await sdk.Map.removeAllFeaturesFromLayer({ layerName: _PIE_SHOW_STOP_POINTS_LAYER });
+            });
             sdk.Events.on({ eventName: 'wme-layer-feature-mouse-enter', eventHandler: navPointHandlers.mouseenter });
             sdk.Events.on({ eventName: 'wme-layer-feature-mouse-leave', eventHandler: navPointHandlers.mouseleave });
         }
@@ -1045,33 +1145,33 @@
         if (settings.ShowAreaPlaceSize) {
             $('#_cbShowAreaPlaceSizeImperial')[0].disabled = false;
             $('#_cbShowAreaPlaceSizeMetric')[0].disabled = false;
-            attachPlaceSizeHandlers();
+            await attachPlaceSizeHandlers();
         }
 
         if (settings.ShowPlaceLocatorCrosshair) {
-            registerEvents(ShowPlaceLocatorCrosshair);
+            registerEvents(pieSafe(ShowPlaceLocatorCrosshair));
         }
 
         // Override WME's entry-point recenter buttons to use PIE's PlaceZoom setting.
         // Delegation on document catches dynamically-rendered wz-button elements.
         $(document).on('click', '.navigation-point-action-focus', function () {
             if (!settings.ShowPlaceLocatorCrosshair) return;
-            setTimeout(() => sdk.Map.setZoomLevel({ zoomLevel: settings.PlaceZoom }), 300);
+            setTimeout(pieSafe(async () => await sdk.Map.setZoomLevel({ zoomLevel: settings.PlaceZoom })), 300);
         });
 
         if (settings.ShowCopyPlaceButton) {
-            registerEvents(ShowCopyPlaceButton);
-            ShowCopyPlaceButton();
+            registerEvents(pieSafe(ShowCopyPlaceButton));
+            await ShowCopyPlaceButton();
         }
 
         if (settings.ShowExternalProviderTooltip) {
-            registerEvents(ShowExternalProviderTooltip);
-            ShowExternalProviderTooltip();
+            registerEvents(pieSafe(ShowExternalProviderTooltip));
+            await ShowExternalProviderTooltip();
         }
 
         if (settings.ShowSearchButton) {
-            registerEvents(ShowSearchButton);
-            ShowSearchButton(); //in case the user opened a PL with a Place selected
+            registerEvents(pieSafe(ShowSearchButton));
+            await ShowSearchButton(); //in case the user opened a PL with a Place selected
         }
 
         if (settings.ClearDescription) {
@@ -1080,9 +1180,9 @@
         }
 
         if (settings.ShowClosestSegmentSelected) {
-            closestSegmentHandlers.undo = () => checkSelection();
-            closestSegmentHandlers.afterEdit = () => checkSelection();
-            closestSegmentHandlers.selection = () => checkSelection();
+            closestSegmentHandlers.undo = pieSafe(async () => await checkSelection());
+            closestSegmentHandlers.afterEdit = pieSafe(async () => await checkSelection());
+            closestSegmentHandlers.selection = pieSafe(async () => await checkSelection());
 
             sdk.Events.on({
                 eventName: 'wme-after-undo',
@@ -1098,14 +1198,14 @@
             });
             sdk.Events.on({
                 eventName: 'wme-data-model-objects-changed',
-                eventHandler: ({ dataModelName }) => {
-                    if (dataModelName === 'venues') ObjectsChanged();
-                },
+                eventHandler: pieSafe(async ({ dataModelName }) => {
+                    if (dataModelName === 'venues') await ObjectsChanged();
+                }),
             });
         }
 
         if (settings.OpenPUR) {
-            purHandlers.selection = () => openPUR();
+            purHandlers.selection = pieSafe(async () => await openPUR());
             sdk.Events.on({
                 eventName: 'wme-selection-changed',
                 eventHandler: purHandlers.selection,
@@ -1116,7 +1216,7 @@
         // GLE's #initLayer() always defaults to isChecked:true, so we override it here on startup.
         //sdk.LayerSwitcher.removeLayerCheckbox({ name: 'PIE - Highlight closed Places' });
         //sdk.LayerSwitcher.addLayerCheckbox({ name: 'PIE - Highlight closed Places', isChecked: settings.GLEShowTempClosed });
-        sdk.LayerSwitcher.setLayerCheckboxChecked({name: layerNames.closedPlaces, isChecked: settings.GLEShowTempClosed});
+        await sdk.LayerSwitcher.setLayerCheckboxChecked({name: layerNames.closedPlaces, isChecked: settings.GLEShowTempClosed});
         GLE.showTempClosedPOIs = settings.GLEShowTempClosed;
 
         if (settings.EnableGLE) GLE.enable();
@@ -1128,46 +1228,46 @@
         }
 
         if (settings.GeometryMods) {
-            registerEvents(InsertGeometryMods);
-            InsertGeometryMods();
+            registerEvents(pieSafe(InsertGeometryMods));
+            await InsertGeometryMods();
         }
 
-        $('.pieSettingsCheckbox').change(async function () {
+        $('.pieSettingsCheckbox').change(pieSafe(async function () {
             var settingName = $(this)[0].id.substr(3);
             settings[settingName] = this.checked;
             saveSettings();
-        });
+        }));
 
-        $('#piePlaceZoom').change(async function () {
+        $('#piePlaceZoom').change(pieSafe(async function () {
             var settingName = $(this)[0].id.substr(3);
             settings[settingName] = $(this)[0].value;
             saveSettings();
-        });
+        }));
 
-        $('#pieDefaultLockLevel').change(async function () {
+        $('#pieDefaultLockLevel').change(pieSafe(async function () {
             settings[$(this)[0].id.substr(3)] = $(this)[0].value;
             saveSettings();
-        });
+        }));
 
-        $('#_cbPlaceNameFontBold').change(async function () {
-            DisplayPlaceNames();
-        });
+        $('#_cbPlaceNameFontBold').change(pieSafe(async function () {
+            await DisplayPlaceNames();
+        }));
 
-        $('#piePlaceNameFontSize').focusout(async function () {
+        $('#piePlaceNameFontSize').focusout(pieSafe(async function () {
             var fontSize = $(this)[0].value;
             if (fontSize == '' || fontSize == '0') $(this)[0].value = 12;
             settings[$(this)[0].id.substr(3)] = fontSize;
             saveSettings();
-            DisplayPlaceNames();
-        });
+            await DisplayPlaceNames();
+        }));
 
-        $('#piePlaceNameFontOutlineWidth').focusout(async function () {
+        $('#piePlaceNameFontOutlineWidth').focusout(pieSafe(async function () {
             var outlineWidth = $(this)[0].value;
             if (outlineWidth == '' || outlineWidth == '0') $(this)[0].value = 3;
             settings[$(this)[0].id.substr(3)] = outlineWidth;
             saveSettings();
-            DisplayPlaceNames();
-        });
+            await DisplayPlaceNames();
+        }));
 
         $('#piePlaceNameFontSize').keypress(function (event) {
             if (event.which < 48 || event.which > 57) event.preventDefault();
@@ -1177,7 +1277,7 @@
             if (event.which < 48 || event.which > 57) event.preventDefault();
         });
 
-        $('#_btnResetFontDefaults').on('click', function () {
+        $('#_btnResetFontDefaults').on('click', pieSafe(async function () {
             settings.PlaceNameFontSize = '12';
             settings.PlaceNameFontOutlineWidth = 3;
             settings.PlaceNameFontBold = true;
@@ -1189,182 +1289,203 @@
             $('#colorPickerFont').val(settings.PlaceNameFontColor);
             $('#colorPickerFontOutline').val(settings.PlaceNameFontOutline);
             saveSettings();
-            DisplayPlaceNames();
-        });
+            await DisplayPlaceNames();
+        }));
 
-        $('#pieSimplifyFactor').focusout(async function () {
+        $('#pieSimplifyFactor').focusout(pieSafe(async function () {
             let factor = $(this)[0].value;
             if (factor == '') $(this)[0].value = 5;
             if (factor > 10) factor = 10;
             if (factor < 0) factor = 0;
             settings[$(this)[0].id.substr(3)] = factor;
-        });
+        }));
 
         //Whenever a Place item is changed, save and update the shortcut description + key badge
-        $('[id^="pieItem"]').change(function () {
+        $('[id^="pieItem"]').change(pieSafe(async function () {
             const itemNum = parseInt(this.id.replace('pieItem', ''), 10);
             settings.NewPlacesList[itemNum - 1] = this.value;
             // When slot is cleared, also clear the saved key so it doesn't come back on reload
             if (!this.value || this.value === 'NONE') settings[`CreateItem${itemNum}Shortcut`] = { raw: null, combo: null };
             saveSettings();
-            _refreshItemShortcut(itemNum);
-        });
+            await _refreshItemShortcut(itemNum);
+            scheduleCategoryButtons();
+        }));
 
         //Load settings into Place Customization list options
         for (let i = 0; i < 12; i++) $('#pieItem' + (i + 1))[0].value = settings.NewPlacesList[i];
 
         /********* SHORTCUTS *********/
+        // Built with a sequential loop: the category name lookup is async, so it cannot run inside Array.from.
+        const _createItemDefs = [];
+        for (let n = 1; n <= 12; n++) {
+            const catName = await _getCategoryLocalizedName(settings.NewPlacesList[n - 1]);
+            _createItemDefs.push({
+                id: `CreateItem${n}Shortcut`,
+                desc: catName ? `${I18n.t('pie.prefs.CreateShortcut')} ${catName}` : `${I18n.t('pie.prefs.CreateShortcut')} ${I18n.t('pie.prefs.Item')} ${n}`,
+                settingsKey: `CreateItem${n}Shortcut`,
+                cb: afterShortcutFires(async () => await PlaceMenuShortcut(n)),
+            });
+        }
         const _shortcutDefs = [
             {
                 id: 'CreateResidentialPlaceShortcut',
                 desc: I18n.t('pie.prefs.CreateResidentialPlaceDesc'),
                 settingsKey: 'CreateResidentialPlaceShortcut',
-                cb: () => startPlacementMode(resCategory, true),
+                cb: afterShortcutFires(async () => await startPlacementMode(resCategory, true)),
             },
             {
                 id: 'CreateParkingLotShortcut',
                 desc: I18n.t('pie.prefs.CreateParkingLotDesc'),
                 settingsKey: 'CreateParkingLotShortcut',
-                cb: () => startPlacementMode('PARKING_LOT', false),
+                cb: afterShortcutFires(async () => await startPlacementMode('PARKING_LOT', false)),
             },
-            { id: 'HideAreaPlacesShortcut', desc: I18n.t('pie.prefs.HideAreaPlacesDesc'), settingsKey: 'ToggleAreaPlacesShortcut', cb: ToggleHideAreaPlaces },
-            { id: 'OrthogonalizeShortcut', desc: I18n.t('pie.prefs.OrthogonalizeDesc'), settingsKey: 'OrthogonalizeShortcut', cb: OrthogonalizePlace },
-            { id: 'SimplifyPlaceShortcut', desc: I18n.t('pie.prefs.SimplifyPlaceDesc'), settingsKey: 'SimplifyPlaceShortcut', cb: SimplifyPlace },
-            ...Array.from({ length: 12 }, (_, i) => {
-                const n = i + 1;
-                const catName = _getCategoryLocalizedName(settings.NewPlacesList[i]);
-                return {
-                    id: `CreateItem${n}Shortcut`,
-                    desc: catName ? `${I18n.t('pie.prefs.CreateShortcut')} ${catName}` : `${I18n.t('pie.prefs.CreateShortcut')} ${I18n.t('pie.prefs.Item')} ${n}`,
-                    settingsKey: `CreateItem${n}Shortcut`,
-                    cb: () => PlaceMenuShortcut(n),
-                };
-            }),
+            { id: 'HideAreaPlacesShortcut', desc: I18n.t('pie.prefs.HideAreaPlacesDesc'), settingsKey: 'ToggleAreaPlacesShortcut', cb: afterShortcutFires(ToggleHideAreaPlaces) },
+            { id: 'OrthogonalizeShortcut', desc: I18n.t('pie.prefs.OrthogonalizeDesc'), settingsKey: 'OrthogonalizeShortcut', cb: afterShortcutFires(OrthogonalizePlace) },
+            { id: 'SimplifyPlaceShortcut', desc: I18n.t('pie.prefs.SimplifyPlaceDesc'), settingsKey: 'SimplifyPlaceShortcut', cb: afterShortcutFires(SimplifyPlace) },
+            ..._createItemDefs,
         ];
         for (const sc of _shortcutDefs) {
             // On script reload, the previous registration still exists — delete it first.
-            if (sdk.Shortcuts.isShortcutRegistered({ shortcutId: sc.id })) sdk.Shortcuts.deleteShortcut({ shortcutId: sc.id });
+            if (await sdk.Shortcuts.isShortcutRegistered({ shortcutId: sc.id })) await sdk.Shortcuts.deleteShortcut({ shortcutId: sc.id });
             // Normalize stored value to {raw, combo} — handles flat strings, hybrid "A+82",
             // WazeWrap "4,82"/"-1", and already-normalized {raw,combo} objects from previous saves.
             settings[sc.settingsKey] = _normalizeShortcut(settings[sc.settingsKey]);
             // Restore default if no key is assigned.
             if (settings[sc.settingsKey].combo == null && sc.defaultKey) settings[sc.settingsKey] = _normalizeShortcut(sc.defaultKey);
-            // Register shortcut; handle key-already-in-use conflicts via SDK error (ZoomShortcuts pattern).
-            // Using try/catch instead of areShortcutKeysInUse pre-check avoids false positives where
-            // WME's own shortcuts share the same key combo and incorrectly clear user-assigned keys.
+            // Check for a key conflict before registering. A conflicting combo is registered unbound and its saved keys
+            // are cleared so the user can reassign them. NOTE: WME's own shortcuts can share a combo; see report.
+            let keys = settings[sc.settingsKey].combo;
+            if (keys && (await sdk.Shortcuts.areShortcutKeysInUse({ shortcutKeys: keys }))) {
+                console.warn(`PIE: Shortcut keys ${keys} for ${sc.id} are already in use; registering unbound.`);
+                settings[sc.settingsKey] = { raw: null, combo: null };
+                keys = null;
+            }
             try {
-                sdk.Shortcuts.createShortcut({ shortcutId: sc.id, description: sc.desc, callback: sc.cb, shortcutKeys: settings[sc.settingsKey].combo });
+                await sdk.Shortcuts.createShortcut({ shortcutId: sc.id, description: sc.desc, callback: sc.cb, shortcutKeys: keys });
             } catch (ex) {
-                if (String(ex).includes('already in use')) {
-                    settings[sc.settingsKey] = { raw: null, combo: null };
-                    try {
-                        sdk.Shortcuts.createShortcut({ shortcutId: sc.id, description: sc.desc, callback: sc.cb, shortcutKeys: null });
-                    } catch (ex2) {
-                        console.error(`PIE: Unable To Create Shortcut: ${sc.id}.  Exception: ${ex2}`);
-                    }
-                } else {
-                    console.error(`PIE: Unable To Create Shortcut: ${sc.id}.  Exception: ${ex}`);
-                }
+                console.error(`PIE: Unable To Create Shortcut: ${sc.id}.  Exception: ${ex}`);
             }
         }
+        await gatherShortcutsFromSdk();
+        persistShortcutsIfChanged();
 
-        $('#piePlaceFilter').on('propertychange keyup paste input', UpdatePlaceFilter);
-        $('input[type=radio][name=PlaceFilterToggle]').change(UpdatePlaceFilter);
+        $('#piePlaceFilter').on('propertychange keyup paste input', pieSafe(UpdatePlaceFilter));
+        $('input[type=radio][name=PlaceFilterToggle]').change(pieSafe(UpdatePlaceFilter));
 
-        window.addEventListener(
-            'beforeunload',
-            function () {
-                checkShortcutsChanged();
-                //saveSettings();
-            },
-            false,
-        );
+        // Sync persist function: an async handler could not finish during unload.
+        window.addEventListener('beforeunload', persistShortcutsIfChanged, false);
 
-        let extprovobserver = new MutationObserver(function (mutations) {
-            mutations.forEach(function (mutation) {
-                for (var i = 0; i < mutation.addedNodes.length; i++) {
-                    var addedNode = mutation.addedNodes[i];
-                    // Only fire up if it's a node
-                    if (addedNode.nodeType === Node.ELEMENT_NODE && ($(addedNode).hasClass('address-edit-view') || $(addedNode).hasClass('conversation-view'))) {
-                        updatePlaceSizeDisplay();
-                        delayFire(250, AddHoursParserInterface);
-                        AddMakePrimaryButtons();
-                        if (settings.ShowPlaceLocatorCrosshair) ShowPlaceLocatorCrosshair();
-                        if (settings.ShowSearchButton) ShowSearchButton();
-                        if (settings.ShowCopyPlaceButton) ShowCopyPlaceButton();
-                        if (settings.GeometryMods) InsertGeometryMods();
+        // Save WME-side shortcut edits as they happen. getAllShortcuts() is async, so beforeunload alone cannot read it.
+        const saveShortcutsNow = () => gatherShortcutsFromSdk().then(persistShortcutsIfChanged).catch((e) => console.error('PIE: shortcut save failed', e));
+        document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveShortcutsNow(); });
+        // Shortcut edits happen inside #shortcuts-dialog; read the SDK after each click/key release there.
+        for (const type of ['click', 'keyup']) {
+            document.addEventListener(type, () => { if (document.querySelector(WME_DOM.shortcutsDialog)) setTimeout(saveShortcutsNow, 0); }, true);
+        }
+
+        // for...of instead of forEach: the body awaits, and forEach would ignore those promises.
+        let extprovobserver = new MutationObserver(
+            pieSafe(async function (mutations) {
+                for (const mutation of mutations) {
+                    for (var i = 0; i < mutation.addedNodes.length; i++) {
+                        var addedNode = mutation.addedNodes[i];
+                        // Only fire up if it's a node
+                        if (addedNode.nodeType === Node.ELEMENT_NODE && ($(addedNode).hasClass('address-edit-view') || $(addedNode).hasClass('conversation-view'))) {
+                            await updatePlaceSizeDisplay();
+                            delayFire(250, pieSafe(AddHoursParserInterface));
+                            await AddMakePrimaryButtons();
+                            if (settings.ShowPlaceLocatorCrosshair) await ShowPlaceLocatorCrosshair();
+                            if (settings.ShowSearchButton) await ShowSearchButton();
+                            if (settings.ShowCopyPlaceButton) await ShowCopyPlaceButton();
+                            if (settings.GeometryMods) await InsertGeometryMods();
+                        }
                     }
                 }
-            });
-        });
+            }),
+        );
 
+        // Keep the predicate cache current while a place filter or hide-area is active (new venues load on pan/zoom).
         sdk.Events.on({
-            eventName: 'wme-data-model-objects-changed',
-            eventHandler: ({ dataModelName }) => {
-                if (dataModelName !== 'venues') return;
-            },
+            eventName: 'wme-map-move-end',
+            eventHandler: pieSafe(async () => {
+                if (!pieFilterRegex && !pieHideAreaEnabled) return;
+                await refreshVenueStyleCache();
+                await sdk.Map.redrawLayer({ layerName: 'venues' });
+            }),
         });
 
-        extprovobserver.observe(document.getElementById('edit-panel'), { childList: true, subtree: true });
+        // Venue add/change/remove/save: refresh the predicate cache (if filtering) and the place-name labels (if shown).
+        const onVenuesChanged = pieSafe(async ({ dataModelName }) => {
+            if (dataModelName !== 'venues') return;
+            if (pieFilterRegex || pieHideAreaEnabled) {
+                await refreshVenueStyleCache();
+                await sdk.Map.redrawLayer({ layerName: 'venues' });
+            }
+            if (isChecked('_cbShowPlaceNames')) await DisplayPlaceNames();
+        });
+        for (const eventName of ['wme-data-model-objects-added', 'wme-data-model-objects-changed', 'wme-data-model-objects-removed', 'wme-data-model-objects-saved']) {
+            sdk.Events.on({ eventName, eventHandler: onVenuesChanged });
+        }
+
+        extprovobserver.observe(document.querySelector(WME_DOM.editPanel), { childList: true, subtree: true });
+
+        // Restored category shortcut row; independent of the other Place features above.
+        initPlaceCategoryButtons();
 
         sdk.Events.on({
             eventName: 'wme-selection-changed',
-            eventHandler: () => {
-                lastSelectedFeature = safeGetSelection()?.objectType ?? lastSelectedFeature;
-                if (hasPlaceSelected()) {
-                    setTimeout(() => {
+            eventHandler: pieSafe(async () => {
+                lastSelectedFeature = (await safeGetSelection())?.objectType ?? lastSelectedFeature;
+                if (await hasPlaceSelected()) {
+                    setTimeout(pieSafe(async () => {
                         //Trim whitespace from start and end of house number field on Places
-                        $('.form-control.house-number').focusout(async function () {
-                            $('.form-control.house-number')[0].value = $('.form-control.house-number')[0].value.trim();
-                        });
+                        $(WME_DOM.houseNumberField).focusout(pieSafe(async function () {
+                            $(WME_DOM.houseNumberField)[0].value = $(WME_DOM.houseNumberField)[0].value.trim();
+                        }));
 
                         //Make Website label a clickable link to the set website
-                        let placeURL = getSelectedFeatures()[0].url || '';
+                        let placeURL = (await getSelectedFeatures())[0]?.url || '';
 
-                        $('input[name="url"]').focusout(async function () {
-                            placeURL = $('input[name="url"]')[0].value.trim();
+                        $(WME_DOM.urlInput).focusout(pieSafe(async function () {
+                            placeURL = $(WME_DOM.urlInput)[0].value.trim();
                             if (placeURL == '') {
-                                $('input[name="url"]').parent().parent().find('label').unwrap();
+                                $(WME_DOM.urlInput).parent().parent().find('label').unwrap();
                                 return;
                             }
                             if (!placeURL.startsWith('http')) placeURL = 'https://' + placeURL;
                             if ($('#websiteLink').length == 0)
-                                $('input[name="url"]')
+                                $(WME_DOM.urlInput)
                                     .parent()
                                     .parent()
                                     .find('label')
                                     .wrap('<a href="' + placeURL + '" id="websiteLink" target="_blank" style="cursor:pointer;"></a>');
                             else $('#websiteLink').attr('href', placeURL);
-                        });
+                        }));
                         if (placeURL != '') {
                             if (!placeURL.startsWith('http')) placeURL = 'https://' + placeURL;
-                            $('input[name="url"]')
+                            $(WME_DOM.urlInput)
                                 .parent()
                                 .parent()
                                 .find('label')
                                 .wrap('<a href="' + placeURL + '" id="websiteLink" target="_blank" style="cursor:pointer;"></a>');
-                            $('input[name="url"]').parent().parent().find('label').css('text-decoration', 'underline');
-                            $('input[name="url"]').parent().parent().find('label').css('cursor', 'pointer');
+                            $(WME_DOM.urlInput).parent().parent().find('label').css('text-decoration', 'underline');
+                            $(WME_DOM.urlInput).parent().parent().find('label').css('cursor', 'pointer');
                         }
-                    }, 0);
+                    }), 0);
                 }
-            },
+            }),
         });
 
-        sdk.Events.on({ eventName: 'wme-map-zoom-changed', eventHandler: DisplayPlaceNames });
-        sdk.Events.on({ eventName: 'wme-map-layer-changed', eventHandler: DisplayPlaceNames });
+        sdk.Events.on({ eventName: 'wme-map-zoom-changed', eventHandler: pieSafe(DisplayPlaceNames) });
+        sdk.Events.on({ eventName: 'wme-map-layer-changed', eventHandler: pieSafe(DisplayPlaceNames) });
 
-        if (settings.ShowPlaceNames) DisplayPlaceNames();
-
-        wazePL = document.querySelector('.WazeControlPermalink>a.fa-link');
-        if (wazePL == null) wazePL = document.querySelector('.permalink');
-        wazePL.id = 'wazePermalink';
+        if (settings.ShowPlaceNames) await DisplayPlaceNames();
 
         /******** Hours Parser ************/
-        registerEvents(AddHoursParserInterface);
-        delayFire(150, AddHoursParserInterface);
-        registerEvents(AddMakePrimaryButtons);
-        AddMakePrimaryButtons();
+        registerEvents(pieSafe(AddHoursParserInterface));
+        delayFire(150, pieSafe(AddHoursParserInterface));
+        registerEvents(pieSafe(AddMakePrimaryButtons));
+        await AddMakePrimaryButtons();
 
         WazeWrap.Interface.ShowScriptUpdate('WME Place Interface Enhancements', GM_info.script.version, updateMessage, '', 'https://www.waze.com/discuss/t/217315');
     }
@@ -1423,9 +1544,9 @@
             '<div class="photoViewerOptionsFooter" style="margin-top:15px;"><button class="btn btn-primary" type="button" id="photoViewerSave">Save</button><button type="button" class="btn btn-default" id="photoViewerCancel">Cancel</button></div>';
         optDiv.appendChild(optDiv2);
 
-        $('#photoViewerCancel').click(async function () {
+        $('#photoViewerCancel').click(pieSafe(async function () {
             $(optDiv).css('display', 'none');
-        });
+        }));
 
         let topbar = document.createElement('div');
         $(topbar).css({ position: 'sticky', top: '0px', width: '100%', height: '23px' });
@@ -1476,7 +1597,7 @@
             cursor: 'pointer',
         });
         refresh.id = 'refreshScan';
-        $(refresh).click(Photos_scan);
+        $(refresh).click(pieSafe(Photos_scan));
         topbar.appendChild(refresh);
 
         let showDiv = document.createElement('div');
@@ -1574,22 +1695,22 @@
         setChecked('photoViewerPreserveLayout', settings.PhotoViewerPreserveLayout);
         setChecked('photoViewerShowHiddenPlaces', settings.PhotoViewerShowHiddenPlaces);
 
-        $('#photoViewerSave').click(async function () {
+        $('#photoViewerSave').click(pieSafe(async function () {
             settings.sortBy = $('#sortBy')[0].value;
             settings.sortOrder = $('#sortOrder')[0].value;
             settings.PhotoViewerPreserveLayout = isChecked('photoViewerPreserveLayout');
             settings.PhotoViewerShowHiddenPlaces = isChecked('photoViewerShowHiddenPlaces');
             saveSettings();
             $(optDiv).css('display', 'none');
-            Photos_scan();
-        });
+            await Photos_scan();
+        }));
     }
 
     function togglePhotoViewerMouseEvent() {
         //if the Places category is not enabled or all of the Place options are not enabled, don't allow opening the viewer - nothing will display.
         if (
-            !$('#layer-switcher-group_places').prop('checked') ||
-            (!$('#layer-switcher-item_parking_places').prop('checked') && !$('#layer-switcher-item_residential_places').prop('checked') && !$('#layer-switcher-item_venues').prop('checked'))
+            !$(WME_DOM.layerGroupPlaces).prop('checked') ||
+            (!$(WME_DOM.layerItemParking).prop('checked') && !$(WME_DOM.layerItemResidential).prop('checked') && !$(WME_DOM.layerItemVenues).prop('checked'))
         ) {
             $('#photoViewerButton').css('cursor', 'not-allowed');
             $('#photoViewerButton').attr('title', 'Enable the Places layers to use this tool');
@@ -1600,23 +1721,23 @@
             $('#photoViewerButton').attr('title', '');
             $('#launchDiv').removeClass('pie-tip-off');
             $('#photoViewerButton').unbind('click');
-            $('#photoViewerButton').click(show_visio);
+            $('#photoViewerButton').click(pieSafe(show_visio));
         }
     }
 
     function hide_visio() {
         $('#photoViewerMainDiv').css('display', 'none');
-        $('#chat-overlay').css('display', 'block');
+        $(WME_DOM.chatOverlay).css('display', 'block');
         $('#launchDiv').css('display', 'inline-block');
         $('#photoViewerZoom').remove();
     }
-    function show_visio() {
-        $('.save-popover-container').css('z-index', 1011);
-        $('.changes-log-region').css('z-index', 1012);
+    async function show_visio() {
+        $(WME_DOM.savePopover).css('z-index', 1011);
+        $(WME_DOM.changesLogRegion).css('z-index', 1012);
         $('#photoViewerMainDiv').css('display', 'block');
-        $('#chat-overlay').css('display', 'none');
+        $(WME_DOM.chatOverlay).css('display', 'none');
         $('#launchDiv').css('display', 'none');
-        Photos_scan();
+        await Photos_scan();
     }
 
     function dynamicSort(property) {
@@ -1639,18 +1760,18 @@
         };
     }
 
-    function Photos_scan() {
+    async function Photos_scan() {
         catalog = [];
-        const selectedIds = safeGetSelection()?.ids ?? [];
-        const venues = sdk.DataModel.Venues.getAll();
+        const selectedIds = (await safeGetSelection())?.ids ?? [];
+        const venues = await sdk.DataModel.Venues.getAll();
 
         venues.sort(dynamicSort((settings.sortOrder === 'sortDesc' ? '-' : '') + settings.sortBy.substr(6)));
         for (let i = 0; i < venues.length; i++) {
             const venue = venues[i];
             if (!venue || venue.id === null || selectedIds.includes(venue.id)) continue;
-            if (venue.images.length !== 0 && onScreen(venue)) catalog.push(venue.id);
+            if (venue.images.length !== 0 && await onScreen(venue)) catalog.push(venue.id);
         }
-        Photos_show();
+        await Photos_show();
     }
 
     async function Photos_show() {
@@ -1658,7 +1779,7 @@
         let picCount = 0;
         let c = 0;
         for (let i = 0; catalog[i]; i++) {
-            let venue = sdk.DataModel.Venues.getById({ venueId: catalog[i] });
+            let venue = await sdk.DataModel.Venues.getById({ venueId: catalog[i] });
             let myplace = await idbPVKeyval.get('Places', venue.id);
             let matchCount = 0;
 
@@ -1705,7 +1826,7 @@
             venueName.style.float = 'left';
             venueName.innerHTML = venue.name;
             if (venue.categories[0] === 'RESIDENTIAL') {
-                const address = sdk.DataModel.Venues.getAddress({ venueId: venue.id });
+                const address = await sdk.DataModel.Venues.getAddress({ venueId: venue.id });
                 venueName.innerHTML = `${address?.houseNumber ?? ''} ${address?.street?.name ?? ''}`.trim();
             }
             venueDiv.appendChild(venueName);
@@ -1752,13 +1873,13 @@
                 purApprove.venue = venue;
                 purApprove.addEventListener(
                     'click',
-                    function (evt) {
+                    pieSafe(async function (evt) {
                         let ven = evt.target.venue;
-                        sdk.DataModel.Venues.updateVenueUpdateRequest({ venueId: ven.id, venueUpdateRequestId: ven.venueUpdateRequests[0].id, isApproved: true });
+                        await sdk.DataModel.Venues.updateVenueUpdateRequest({ venueId: ven.id, venueUpdateRequestId: ven.venueUpdateRequests[0].id, isApproved: true });
                         $($(this).parent().parent()).css('border', '1px solid #0f0');
                         $($(this).parent().parent().find('img')).css('border', '1px solid #0f0');
                         $(this).parent().remove();
-                    },
+                    }),
                     false,
                 );
                 purActions.appendChild(purApprove);
@@ -1770,11 +1891,11 @@
                 purReject.venue = venue;
                 purReject.addEventListener(
                     'click',
-                    function (evt) {
+                    pieSafe(async function (evt) {
                         let ven = evt.target.venue;
-                        sdk.DataModel.Venues.updateVenueUpdateRequest({ venueId: ven.id, venueUpdateRequestId: ven.venueUpdateRequests[0].id, isApproved: false });
+                        await sdk.DataModel.Venues.updateVenueUpdateRequest({ venueId: ven.id, venueUpdateRequestId: ven.venueUpdateRequests[0].id, isApproved: false });
                         $(this).parent().parent().remove();
-                    },
+                    }),
                     false,
                 );
                 purActions.appendChild(purReject);
@@ -1792,17 +1913,17 @@
             venuePos.addEventListener(
                 'click',
                 (function (geo, id) {
-                    return function () {
+                    return async function () {
                         hide_visio();
                         let venueList = [];
-                        const v = sdk.DataModel.Venues.getById({ venueId: id });
+                        const v = await sdk.DataModel.Venues.getById({ venueId: id });
                         if (v) venueList.push(v);
 
                         const center = turf.centroid(geo).geometry.coordinates;
-                        sdk.Map.setMapCenter({ lonLat: { lon: center[0], lat: center[1] } });
-                        sdk.Map.setZoomLevel({ zoomLevel: settings.PlaceZoom });
-                        sdk.Editing.clearSelection();
-                        sdk.Editing.setSelection({ selection: { ids: venueList.map((v) => v.id || v), objectType: 'venue' } });
+                        await sdk.Map.setMapCenter({ lonLat: { lon: center[0], lat: center[1] } });
+                        await sdk.Map.setZoomLevel({ zoomLevel: settings.PlaceZoom });
+                        await sdk.Editing.clearSelection();
+                        await sdk.Editing.setSelection({ selection: { ids: venueList.map((v) => v.id || v), objectType: 'venue' } });
                     };
                 })(venue.geometry, catalog[i]),
                 false,
@@ -1851,10 +1972,10 @@
                 venueImg.addEventListener(
                     'click',
                     (function (imageid, venue, approved) {
-                        return function () {
+                        return async function () {
                             Photos_zoom(venue, imageid, approved);
-                            sdk.Editing.clearSelection();
-                            $('#venue-edit-photos').css('display', 'block');
+                            await sdk.Editing.clearSelection();
+                            $(WME_DOM.venueEditPhotos).css('display', 'block');
                             $(WME_DOM.venueEditGeneral).css('display', 'none');
                         };
                     })(img.id, venue, img.isApproved),
@@ -1867,10 +1988,10 @@
                     $(deleteImg).addClass('fa fa-trash-o');
                     $(deleteImg).css({ float: 'right', cursor: 'pointer', title: 'Delete photo' });
                     $(deleteImg).prop({ 'data-id': venue.id, 'data-imageID': img.id });
-                    $(deleteImg).click(async function () {
+                    $(deleteImg).click(pieSafe(async function () {
                         let imageID = $(this).prop('data-imageID');
-                        DeleteImage(venue, imageID);
-                    });
+                        await DeleteImage(venue, imageID);
+                    }));
                     imgDIV.appendChild(deleteImg);
                 } else {
                     if (venue.approved) {
@@ -1886,11 +2007,11 @@
                         purApprove.currImage = img.id;
                         purApprove.addEventListener(
                             'click',
-                            function (evt) {
-                                processPlacePUR(evt, true);
+                            pieSafe(async function (evt) {
+                                await processPlacePUR(evt, true);
                                 $($(this).parent().parent()).css('border', '1px solid #0f0');
                                 $(this).parent().remove();
-                            },
+                            }),
                             false,
                         );
                         purActions.appendChild(purApprove);
@@ -1906,10 +2027,10 @@
                         purReject.currImage = img.id;
                         purReject.addEventListener(
                             'click',
-                            function (evt) {
-                                processPlacePUR(evt, false);
+                            pieSafe(async function (evt) {
+                                await processPlacePUR(evt, false);
                                 $(this).parent().remove();
-                            },
+                            }),
                             false,
                         );
                         purActions.appendChild(purReject);
@@ -1926,7 +2047,7 @@
         $('#imagesqty').html(picCount);
     }
 
-    function processPlacePUR(evt, approve) {
+    async function processPlacePUR(evt, approve) {
         let ven = evt.target.venue;
         let currImage = evt.target.currImage;
         let pur;
@@ -1939,11 +2060,11 @@
                 }
             }
         }
-        if (pur) sdk.DataModel.Venues.updateVenueUpdateRequest({ venueId: ven.id, venueUpdateRequestId: pur.id, isApproved: approve });
+        if (pur) await sdk.DataModel.Venues.updateVenueUpdateRequest({ venueId: ven.id, venueUpdateRequestId: pur.id, isApproved: approve });
     }
 
-    function DeleteImage(venue, imageID) {
-        sdk.DataModel.Venues.deleteImage({ venueId: venue.id, imageId: imageID });
+    async function DeleteImage(venue, imageID) {
+        await sdk.DataModel.Venues.deleteImage({ venueId: venue.id, imageId: imageID });
         const remainingCount = venue.images.length - 1;
         if (remainingCount > 0) {
             if (settings.PhotoViewerPreserveLayout) $(`#${imageID}`).css('visibility', 'hidden');
@@ -1957,8 +2078,8 @@
         }
     }
 
-    function onScreen(obj) {
-        if (obj && obj.geometry) return isInMapExtent(obj.geometry);
+    async function onScreen(obj) {
+        if (obj && obj.geometry) return await isInMapExtent(obj.geometry);
         return false;
     }
 
@@ -1998,11 +2119,11 @@
             zoom.remove();
         };
         $(WME_DOM.map).append(zoom);
-        $('#zoomDelete').click(async function () {
-            DeleteImage(venue, id);
-        });
+        $('#zoomDelete').click(pieSafe(async function () {
+            await DeleteImage(venue, id);
+        }));
 
-        $('#zoomPrev').click(async function () {
+        $('#zoomPrev').click(pieSafe(async function () {
             if (zoomPicIndex > 0) {
                 zoomPicIndex--;
                 $('#zoomImage').attr('src', `https://venue-image.waze.com/thumbs/thumb700_${images[zoomPicIndex].id}`);
@@ -2011,9 +2132,9 @@
                 $('#zoomDate').text(d.toLocaleString());
             }
             event.stopPropagation();
-        });
+        }));
 
-        $('#zoomNext').click(async function () {
+        $('#zoomNext').click(pieSafe(async function () {
             if (zoomPicIndex < images.length - 1) {
                 zoomPicIndex++;
                 $('#zoomImage').attr('src', `https://venue-image.waze.com/thumbs/thumb700_${images[zoomPicIndex].id}`);
@@ -2022,31 +2143,35 @@
                 $('#zoomDate').text(d.toLocaleString());
             }
             event.stopPropagation();
-        });
+        }));
     }
 
-    function PlaceMenuShortcut(itemNum) {
+    async function PlaceMenuShortcut(itemNum) {
         const cat = settings.NewPlacesList[itemNum - 1];
         if (!cat || cat === 'NONE') return;
         // Parking lots and gas stations are always area; everything else defaults to point
         const isPoint = cat !== 'PARKING_LOT' && cat !== 'GAS_STATION';
-        if (hasPlaceSelected()) {
+        if (await hasPlaceSelected()) {
             //add the category to the Place
-            const selected = getSelectedFeatures()[0];
+            const selected = (await getSelectedFeatures())[0];
+            if (!selected) {
+                console.error('PIE: Category not added: no Place selected.');
+                return;
+            }
             const newCategories = [].concat(selected.categories);
             if (selected.categories.indexOf(cat) === -1) {
                 //if the category isn't already on the Place, add it
                 newCategories.push(cat);
-                sdk.DataModel.Venues.updateVenue({ venueId: selected.id, categories: newCategories });
+                await sdk.DataModel.Venues.updateVenue({ venueId: selected.id, categories: newCategories });
             }
         } else {
             //start new Place placement mode
-            startPlacementMode(cat, isPoint);
+            await startPlacementMode(cat, isPoint);
         }
     }
 
-    function AddHoursParserInterface() {
-        if (hasPlaceSelected()) {
+    async function AddHoursParserInterface() {
+        if (await hasPlaceSelected()) {
             var $PIEHoursParser = $('<div>', { style: 'min-height:20px' });
             if (!$('#PIEHoursParserDiv').length) {
                 $PIEHoursParser.html(
@@ -2072,7 +2197,7 @@
                 );
                 var appendDiv = function (attempt) {
                     attempt = attempt || 1;
-                    var $target = $('div#venue-edit-more-info');
+                    var $target = $(WME_DOM.venueEditMoreInfo);
                     if ($target.length === 0) {
                         if (attempt <= 10)
                             setTimeout(function () {
@@ -2081,14 +2206,14 @@
                         return;
                     }
                     $target.append($PIEHoursParser.html());
-                    $('#PIEAppendHours').click(async function () {
-                        addHours(false);
-                    });
-                    $('#PIEReplaceHours').click(async function () {
-                        addHours(true);
-                    });
+                    $('#PIEAppendHours').click(pieSafe(async function () {
+                        await addHours(false);
+                    }));
+                    $('#PIEReplaceHours').click(pieSafe(async function () {
+                        await addHours(true);
+                    }));
                     // Enter = Add hours, shift || ctrl + Enter = new line
-                    $('#PIE-hourspaste').keydown(function (event) {
+                    $('#PIE-hourspaste').keydown(pieSafe(async function (event) {
                         if (event.keyCode === 13) {
                             if (event.ctrlKey) {
                                 // Simulate a newline event (shift + enter)
@@ -2103,18 +2228,18 @@
                                 event.preventDefault();
                                 event.returnValue = false;
                                 event.cancelBubble = true;
-                                addHours(false);
+                                await addHours(false);
                                 return false;
                             }
                         }
-                    });
+                    }));
                 };
                 delayFire(300, appendDiv);
             }
         }
     }
 
-    function addHours(replaceAll = false) {
+    async function addHours(replaceAll = false) {
         var pasteHours = $('#PIE-hourspaste').val();
         if (pasteHours.trim() === '') return;
 
@@ -2139,10 +2264,12 @@
             pasteHours = pasteHours.replace(lngFullDate[i], englishNames[i]);
         }
 
-        if (!replaceAll) pasteHours = pasteHours + ',' + getOpeningHours(getSelectedFeatures()[0]).join(',');
+        if (!replaceAll) pasteHours = pasteHours + ',' + getOpeningHours((await getSelectedFeatures())[0]).join(',');
         var parserResult = hoursparser.parseHours(pasteHours);
         if (parserResult.hours && parserResult.overlappingHours === false && parserResult.sameOpenAndCloseTimes === false && parserResult.parseError === false) {
-            sdk.DataModel.Venues.updateVenue({ venueId: getSelectedPlace().id, openingHours: parserResult.hours });
+            const pastedVenue = await getSelectedPlace();
+            if (pastedVenue) await sdk.DataModel.Venues.updateVenue({ venueId: pastedVenue.id, openingHours: parserResult.hours });
+            else console.error('PIE: Hours paste not applied: no Place selected.');
             $('#PIE-hourspaste').css({ 'border-color': '' });
             $('#PIEHoursParserError').empty();
         } else {
@@ -2171,22 +2298,24 @@
         // Inject a <style> to resize them via CSS instead of poking OL internals.
         $('#pieGeoHandleStyle').remove();
         if (radius > 6) {
-            $('<style id="pieGeoHandleStyle">').text(`circle[id^="OpenLayers_Geometry_Point_"][fill="white"][r="6"] { r: ${radius}px !important; }`).appendTo('head');
+            $('<style id="pieGeoHandleStyle">').text(`${WME_DOM.olGeometryPointHandle}[fill="white"][r="6"] { r: ${radius}px !important; }`).appendTo('head');
         }
     }
 
-    function UpdatePlaceFilter() {
+    async function UpdatePlaceFilter() {
         const filterText = $('#piePlaceFilter').val().trim();
         pieFilterRegex = filterText ? new RegExp(filterText, 'ig') : null;
         pieFilterHideMode = $('#_rbHidePlaces').prop('checked');
-        sdk.Map.redrawLayer({ layerName: 'venues' });
-        DisplayPlaceNames();
+        await refreshVenueStyleCache();
+        await sdk.Map.redrawLayer({ layerName: 'venues' });
+        await DisplayPlaceNames();
     }
 
-    function ToggleHideAreaPlaces() {
+    async function ToggleHideAreaPlaces() {
         pieHideAreaEnabled = !pieHideAreaEnabled;
-        sdk.Map.redrawLayer({ layerName: 'venues' });
-        DisplayPlaceNames();
+        await refreshVenueStyleCache();
+        await sdk.Map.redrawLayer({ layerName: 'venues' });
+        await DisplayPlaceNames();
     }
 
     /**
@@ -2203,18 +2332,18 @@
      *
      * @param {Object} sdkVenue - SDK Venue object with geometry and navigationPoints properties
      */
-    function drawNavPointClosestSegmentLines(sdkVenue) {
+    async function drawNavPointClosestSegmentLines(sdkVenue) {
         try {
-            if (sdk.Map.getZoomLevel() < 16) return;
+            if (await sdk.Map.getZoomLevel() < 16) return;
             const isArea = sdkVenue.geometry.type === 'Polygon';
 
             const navPoint = navPointManager.getVenueRawNavPoint(sdkVenue);
-            const targetNavPoint = navPointManager.getVenueOnSegmentNavPoint(sdkVenue);
+            const targetNavPoint = await navPointManager.getVenueOnSegmentNavPoint(sdkVenue);
 
             // Guard against null returns
             if (!navPoint || !targetNavPoint) return;
 
-            sdk.Map.addFeaturesToLayer({
+            await sdk.Map.addFeaturesToLayer({
                 layerName: _PIE_SHOW_STOP_POINTS_LAYER,
                 features: [
                     turf.lineString([navPoint.coordinates, targetNavPoint.coordinates], { styleName: 'lineStyleToClosestSeg' }, { id: 'pie_hover_line_to_seg' }),
@@ -2225,7 +2354,7 @@
             //place center to nav point
             const startPt = isArea ? turf.centroid(sdkVenue.geometry).geometry : sdkVenue.geometry;
             if ((sdkVenue.navigationPoints && sdkVenue.navigationPoints.length > 0) || isArea) {
-                sdk.Map.addFeaturesToLayer({
+                await sdk.Map.addFeaturesToLayer({
                     layerName: _PIE_SHOW_STOP_POINTS_LAYER,
                     features: [
                         turf.lineString([startPt.coordinates, navPoint.coordinates], { styleName: 'lineStyleToNavPoint' }, { id: 'pie_hover_line_to_nav' }),
@@ -2238,30 +2367,30 @@
         }
     }
 
-    function ObjectsChanged() {
-        if (placeIsPoint && safeGetSelection()?.objectType === 'venue') {
-            removeDragCallbacks();
-            checkSelection();
+    async function ObjectsChanged() {
+        if (placeIsPoint && (await safeGetSelection())?.objectType === 'venue') {
+            await removeDragCallbacks();
+            await checkSelection();
         }
     }
 
-    function clearClosesetSegmentLayerFeatures() {
-        sdk.Map.removeAllFeaturesFromLayer({ layerName: _PIE_CLOSEST_SEGMENT_LAYER });
+    async function clearClosesetSegmentLayerFeatures() {
+        await sdk.Map.removeAllFeaturesFromLayer({ layerName: _PIE_CLOSEST_SEGMENT_LAYER });
     }
 
-    function checkConditions() {
-        const sel = safeGetSelection();
-        const a = sdk.Map.getZoomLevel() > 15,
-              b = sdk.Map.isLayerVisible({ layerName: 'venues' }),
-              c = sdk.Map.isLayerVisible({ layerName: _PIE_CLOSEST_SEGMENT_LAYER }),
-              d = !$('#map-lightbox > div').is(':visible'),
+    async function checkConditions() {
+        const sel = await safeGetSelection();
+        const a = await sdk.Map.getZoomLevel() > 15,
+              b = await sdk.Map.isLayerVisible({ layerName: 'venues' }),
+              c = await sdk.Map.isLayerVisible({ layerName: _PIE_CLOSEST_SEGMENT_LAYER }),
+              d = !$(WME_DOM.mapLightboxContent).is(':visible'),
               e = sel !== null && sel.objectType !== 'bigJunction';
         return a && b && c && d && e;
     }
 
     // start, end: WGS84 GeoJSON Point geometries; lStyle, pStyle: styleName strings
-    function drawLine(start, end, lStyle, pStyle) {
-        sdk.Map.addFeaturesToLayer({
+    async function drawLine(start, end, lStyle, pStyle) {
+        await sdk.Map.addFeaturesToLayer({
             layerName: _PIE_CLOSEST_SEGMENT_LAYER,
             features: [
                 turf.lineString([start.coordinates, end.coordinates], { styleName: lStyle }, { id: 'pie_closest_line' }),
@@ -2283,34 +2412,34 @@
      * @param {boolean} [ignorePLR=false] - If true, skip parking lot roads (roadType 20)
      * @param {boolean} [ignorePrivate=false] - If true, skip private roads (roadType 17)
      */
-    function drawNearestLanding(navPointGeoJSON, ignorePLR = false, ignorePrivate = false) {
-        const closestSegment = findClosestSegmentTurf(navPointGeoJSON, ignorePLR, ignorePrivate);
+    async function drawNearestLanding(navPointGeoJSON, ignorePLR = false, ignorePrivate = false) {
+        const closestSegment = await findClosestSegmentTurf(navPointGeoJSON, ignorePLR, ignorePrivate);
         if (!closestSegment) return;
-        clearClosesetSegmentLayerFeatures();
-        drawLine(navPointGeoJSON, closestSegment.closestPoint, 'lineStyleToClosestSeg', 'pointStyle');
+        await clearClosesetSegmentLayerFeatures();
+        await drawLine(navPointGeoJSON, closestSegment.closestPoint, 'lineStyleToClosestSeg', 'pointStyle');
     }
 
     var placeIsPoint = false;
-    function checkSelection() {
-        if (!checkConditions()) {
-            removeDragCallbacks();
+    async function checkSelection() {
+        if (!await checkConditions()) {
+            await removeDragCallbacks();
             return;
         }
 
-        setTimeout(() => {
-            const selected = safeGetSelection();
+        setTimeout(pieSafe(async () => {
+            const selected = await safeGetSelection();
             if (selected === null) {
-                removeDragCallbacks();
-                clearClosesetSegmentLayerFeatures();
+                await removeDragCallbacks();
+                await clearClosesetSegmentLayerFeatures();
                 return;
             }
             if (selected.objectType !== 'venue') {
-                removeDragCallbacks();
-                clearClosesetSegmentLayerFeatures();
+                await removeDragCallbacks();
+                await clearClosesetSegmentLayerFeatures();
                 return;
             }
 
-            const selectedVenue = sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
+            const selectedVenue = await sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
             if (!selectedVenue) return;
 
             placeIsPoint = selectedVenue.geometry.type === 'Point';
@@ -2318,31 +2447,31 @@
                 // WGS84 GeoJSON Point geometry — use nav point if available, else venue geometry
                 let entryExitPoint = selectedVenue.geometry;
                 if (selectedVenue.navigationPoints && selectedVenue.navigationPoints.length > 0) entryExitPoint = selectedVenue.navigationPoints[0].point;
-                drawNearestLanding(entryExitPoint);
+                await drawNearestLanding(entryExitPoint);
             } else {
                 // Area place
-                if (!selectedVenue.navigationPoints || selectedVenue.navigationPoints.length === 0) drawNearestLanding(turf.centroid(selectedVenue.geometry).geometry);
+                if (!selectedVenue.navigationPoints || selectedVenue.navigationPoints.length === 0) await drawNearestLanding(turf.centroid(selectedVenue.geometry).geometry);
                 else {
-                    for (let i = 0; i < selectedVenue.navigationPoints.length; i++) drawNearestLanding(selectedVenue.navigationPoints[i].point);
+                    for (let i = 0; i < selectedVenue.navigationPoints.length; i++) await drawNearestLanding(selectedVenue.navigationPoints[i].point);
                 }
             }
-        }, 0);
+        }), 0);
     }
 
-    function removeDragCallbacks() {
-        clearClosesetSegmentLayerFeatures();
+    async function removeDragCallbacks() {
+        await clearClosesetSegmentLayerFeatures();
     }
 
     function initColorPicker() {
-        $('#colorPickerFont').val(settings.PlaceNameFontColor).on('change', colorPickerChanged);
-        $('#colorPickerFontOutline').val(settings.PlaceNameFontOutline).on('change', colorPickerChanged);
+        $('#colorPickerFont').val(settings.PlaceNameFontColor).on('change', pieSafe(colorPickerChanged));
+        $('#colorPickerFontOutline').val(settings.PlaceNameFontOutline).on('change', pieSafe(colorPickerChanged));
     }
 
-    function colorPickerChanged() {
+    async function colorPickerChanged() {
         settings.PlaceNameFontColor = $('#colorPickerFont').val();
         settings.PlaceNameFontOutline = $('#colorPickerFontOutline').val();
         saveSettings();
-        DisplayPlaceNames();
+        await DisplayPlaceNames();
     }
 
     function registerEvents(handler) {
@@ -2401,8 +2530,8 @@
         delete eventHandlers.afterEdit;
     }
 
-    function DisplayPlaceNames() {
-        sdk.Map.removeAllFeaturesFromLayer({ layerName: 'PIEPlaceNameLayer' });
+    async function DisplayPlaceNames() {
+        await sdk.Map.removeAllFeaturesFromLayer({ layerName: 'PIEPlaceNameLayer' });
         const showNames = isChecked('_cbShowPlaceNames');
         const showPoint = isChecked('_cbShowPlaceNamesPoint');
         const showArea = isChecked('_cbShowPlaceNamesArea');
@@ -2410,10 +2539,11 @@
         const showPLA = isChecked('_cbShowPlaceNamesPLA');
 
         if (showNames) {
-            for (const venue of sdk.DataModel.Venues.getAll()) {
+            const [venues, zoom, extent] = await Promise.all([sdk.DataModel.Venues.getAll(), sdk.Map.getZoomLevel(), sdk.Map.getMapExtent()]);
+            for (const venue of venues) {
                 const isPoint = venueIsPoint(venue);
-                if ((isPoint && sdk.Map.getZoomLevel() >= 17) || (!isPoint && sdk.Map.getZoomLevel() >= 15)) {
-                    if (isInMapExtent(venue.geometry)) {
+                if ((isPoint && zoom >= 17) || (!isPoint && zoom >= 15)) {
+                    if (await isInMapExtent(venue.geometry, extent)) {
                         if ((isPoint && showPoint) || (!isPoint && showArea && !venueIsParkingLot(venue)) || (!isPoint && showPLA && venueIsParkingLot(venue))) {
                             const placeFilter = $('#piePlaceFilter').val();
                             if (placeFilter.length > 0) {
@@ -2427,7 +2557,7 @@
                             let placeName = WordWrap((venue.name || '').trim() + lockStr);
 
                             if (venue.categories && venue.categories[0] === 'RESIDENTIAL') {
-                                const houseNum = sdk.DataModel.Venues.getAddress({ venueId: venue.id })?.houseNumber || '';
+                                const houseNum = (await sdk.DataModel.Venues.getAddress({ venueId: venue.id }))?.houseNumber || '';
                                 placeName = houseNum + ((venue.name || '').trim() !== '' ? ' - ' + (venue.name || '') : '') + lockStr;
                             }
                             const placeNameLabel = turf.point(
@@ -2447,7 +2577,7 @@
                                 },
                                 { id: `placeNameLabelPoint_${placeName.trim()}` },
                             );
-                            sdk.Map.addFeatureToLayer({ feature: placeNameLabel, layerName: 'PIEPlaceNameLayer' });
+                            await sdk.Map.addFeatureToLayer({ feature: placeNameLabel, layerName: 'PIEPlaceNameLayer' });
                         }
                     }
                 }
@@ -2468,30 +2598,30 @@
     var newPlaceCategory = '';
     async function startPlacementMode(category, isPoint) {
         if (category === 'PARKING_LOT') {
-            if (!$('#layer-switcher-item_parking_places').prop('checked')) {
-                if (!$('#layer-switcher-group_places').prop('checked')) $('#layer-switcher-group_places').trigger('click');
-                $('#layer-switcher-item_parking_places').trigger('click');
+            if (!$(WME_DOM.layerItemParking).prop('checked')) {
+                if (!$(WME_DOM.layerGroupPlaces).prop('checked')) $(WME_DOM.layerGroupPlaces).trigger('click');
+                $(WME_DOM.layerItemParking).trigger('click');
             }
         } else if (category === resCategory) {
-            if (!$('#layer-switcher-item_residential_places').prop('checked')) {
-                if (!$('#layer-switcher-group_places').prop('checked')) $('#layer-switcher-group_places').trigger('click');
-                $('#layer-switcher-item_residential_places').trigger('click');
+            if (!$(WME_DOM.layerItemResidential).prop('checked')) {
+                if (!$(WME_DOM.layerGroupPlaces).prop('checked')) $(WME_DOM.layerGroupPlaces).trigger('click');
+                $(WME_DOM.layerItemResidential).trigger('click');
             }
         }
         newPlaceCategory = category;
         if (isPoint) {
             const geo = await sdk.Map.drawPoint();
-            endPlacementMode(geo, category, isPoint);
+            await endPlacementMode(geo, category, isPoint);
         } else {
-            sdk.Map.drawPolygon().then((coordinates) => {
-                doneHandler(coordinates);
-            });
+            sdk.Map.drawPolygon().then(pieSafe(async (coordinates) => {
+                await doneHandler(coordinates);
+            }));
         }
         document.addEventListener('keyup', keyUpHandler, false);
     }
 
-    function doneHandler(geom) {
-        createPlace(geom, newPlaceCategory, false);
+    async function doneHandler(geom) {
+        await createPlace(geom, newPlaceCategory, false);
     }
 
     function keyUpHandler(e) {
@@ -2504,26 +2634,26 @@
         document.removeEventListener('keyup', keyUpHandler);
     }
 
-    function endPlacementMode(geometry, category, isPoint) {
+    async function endPlacementMode(geometry, category, isPoint) {
         disablePlacementMode();
-        createPlace(geometry, category, isPoint);
+        await createPlace(geometry, category, isPoint);
     }
 
     async function createPlace(geometry, category, _isPoint) {
         const sdkCategory = category;
-        const newPlaceId = sdk.DataModel.Venues.addVenue({ category: sdkCategory, geometry }).toString();
+        const newPlaceId = (await sdk.DataModel.Venues.addVenue({ category: sdkCategory, geometry })).toString();
 
         if (category === resCategory) {
-            sdk.DataModel.Venues.replaceNavigationPoints({
+            await sdk.DataModel.Venues.replaceNavigationPoints({
                 navigationPoints: [{ isEntry: true, isPrimary: true, point: geometry }],
                 venueId: newPlaceId,
             });
         }
-        sdk.DataModel.Venues.updateVenue({ venueId: newPlaceId, lockRank: Number(settings.DefaultLockLevel) });
+        await sdk.DataModel.Venues.updateVenue({ venueId: newPlaceId, lockRank: Number(settings.DefaultLockLevel) });
 
         const searchPoint = turf.centroid(geometry).geometry;
         // The Skip PLR & Skip Unnamed PR settings were merged. Passing SkipPLR for both. I did not change the function in case they are split in the future.
-        const closestSeg = findClosestSegmentTurf(searchPoint, settings.SkipPLR, settings.SkipPLR);
+        const closestSeg = await findClosestSegmentTurf(searchPoint, settings.SkipPLR, settings.SkipPLR);
 
         if (closestSeg) {
             const sdkSeg = closestSeg.segment;
@@ -2532,19 +2662,19 @@
 
                 // Only apply alt city logic if UseCityFromClosestSeg is ON
                 if (settings.UseCityFromClosestSeg && settings.UseAltCity) {
-                    const primaryStreet = sdk.DataModel.Streets.getById({ streetId });
-                    const primaryCity = sdk.DataModel.Cities.getById({ cityId: primaryStreet.cityId });
+                    const primaryStreet = await sdk.DataModel.Streets.getById({ streetId });
+                    const primaryCity = await sdk.DataModel.Cities.getById({ cityId: primaryStreet.cityId });
                     if (primaryCity.name === '' && sdkSeg.alternateStreetIds.length > 0) {
                         for (const altId of sdkSeg.alternateStreetIds) {
-                            const altStreet = sdk.DataModel.Streets.getById({ streetId: altId });
-                            const altCity = sdk.DataModel.Cities.getById({ cityId: altStreet.cityId });
+                            const altStreet = await sdk.DataModel.Streets.getById({ streetId: altId });
+                            const altCity = await sdk.DataModel.Cities.getById({ cityId: altStreet.cityId });
                             if (altCity.name) {
-                                const streetMatch = sdk.DataModel.Streets.getStreet({ cityId: altStreet.cityId, streetName: primaryStreet.name })?.id;
+                                const streetMatch = (await sdk.DataModel.Streets.getStreet({ cityId: altStreet.cityId, streetName: primaryStreet.name }))?.id;
                                 if (streetMatch) {
                                     streetId = streetMatch;
                                 }
                                 else {
-                                    streetId = sdk.DataModel.Streets.addStreet({ cityId: altStreet.cityId, streetName: primaryStreet.name }).id;
+                                    streetId = (await sdk.DataModel.Streets.addStreet({ cityId: altStreet.cityId, streetName: primaryStreet.name })).id;
                                 }
                                 break;
                             }
@@ -2554,10 +2684,9 @@
 
                 // Only update street if UseStreetFromClosestSeg is ON
                 if (settings.UseStreetFromClosestSeg) {
-                    sdk.DataModel.Venues.updateAddress({
+                    await sdk.DataModel.Venues.updateAddress({
                         venueId: newPlaceId,
-                        streetId: streetId,
-                        houseNumber: '',
+                        addressData: { streetId: streetId, houseNumber: '' },
                     });
                 }
             }
@@ -2567,53 +2696,58 @@
 
         // Always open newly created places in Edit Mode (not View Mode)
         await new Promise((r) => setTimeout(r, 20));
-        sdk.Editing.setSelection({ selection: { objectType: 'venue', ids: [newPlaceId] } });
+        await sdk.Editing.setSelection({ selection: { objectType: 'venue', ids: [newPlaceId] } });
 
         // Only activate address editor if EditRPPAfterCreated setting is ON
         if (settings.EditRPPAfterCreated) {
-            setTimeout(editRPPAddress, 50);
+            setTimeout(pieSafe(editRPPAddress), 50);
         }
     }
 
+    /** Runs func after ms without blocking the caller (call sites do not await). Errors are logged here, not left unhandled. */
     async function delayFire(ms, func) {
         await new Promise((r) => setTimeout(r, ms));
-        func();
+        try {
+            await func();
+        } catch (e) {
+            console.error('PIE:', e);
+        }
     }
 
     async function editRPPAddress(rppTries = 1) {
         if ($(WME_DOM.addressFullAddress).length > 0) {
             $(WME_DOM.addressFullAddress).trigger('click');
             await new Promise((r) => setTimeout(r, 150));
-            $('input', $(WME_DOM.houseNumber)[0].shadowRoot).focus();
+            $(WME_DOM.houseNumberShadowInput, $(WME_DOM.houseNumber)[0].shadowRoot).focus();
         } else if (rppTries < 1000) {
             console.log('WMEPIE: waiting for .full-address');
-            setTimeout(async function () {
-                editRPPAddress(++rppTries);
-            }, 200);
+            setTimeout(pieSafe(async function () {
+                await editRPPAddress(++rppTries);
+            }), 200);
         }
     }
 
-    function buildItemOption(itemNumber) {
+    async function buildItemOption(itemNumber) {
         return [
             `<div style="display:flex; align-items:center; padding:2px 4px; gap:6px;">`,
             `<span style="min-width:14px; text-align:right; color:#888; font-size:0.85em; flex-shrink:0;">${itemNumber}</span>`,
-            buildItemList(itemNumber),
+            await buildItemList(itemNumber),
             `</div>`,
         ].join('');
     }
 
-    function buildLockLevelsList() {
+    async function buildLockLevelsList() {
         var $lockLevels = $('<div>');
-        for (var i = 0; i < sdk.State.getUserInfo()?.rank + 1; i++) $lockLevels.append('<option value=' + i + '>' + (i + 1) + '</option>');
+        for (var i = 0; i < (await sdk.State.getUserInfo())?.rank + 1; i++) $lockLevels.append('<option value=' + i + '>' + (i + 1) + '</option>');
 
         return $lockLevels.html();
     }
 
-    function attachPlaceSizeHandlers() {
-        areaHandlers.selection = () => updatePlaceSizeDisplay();
-        areaHandlers.afterEdit = () => updatePlaceSizeDisplay();
-        areaHandlers.undo = () => updatePlaceSizeDisplay();
-        areaHandlers.redoClear = () => updatePlaceSizeDisplay();
+    async function attachPlaceSizeHandlers() {
+        areaHandlers.selection = pieSafe(async () => await updatePlaceSizeDisplay());
+        areaHandlers.afterEdit = pieSafe(async () => await updatePlaceSizeDisplay());
+        areaHandlers.undo = pieSafe(async () => await updatePlaceSizeDisplay());
+        areaHandlers.redoClear = pieSafe(async () => await updatePlaceSizeDisplay());
         areaHandlers.noEdits = () => noActions();
 
         sdk.Events.on({
@@ -2637,7 +2771,7 @@
             eventHandler: areaHandlers.noEdits,
         });
 
-        updatePlaceSizeDisplay();
+        await updatePlaceSizeDisplay();
     }
 
     function removePlaceSizeHandlers() {
@@ -2674,9 +2808,9 @@
 
         Object.keys(areaHandlers).forEach((key) => delete areaHandlers[key]);
     }
-    function openPUR() {
-        if (!hasPlaceSelected()) return;
-        const venue = getSelectedPlace();
+    async function openPUR() {
+        if (!await hasPlaceSelected()) return;
+        const venue = await getSelectedPlace();
         if (!venue || venue.venueUpdateRequests.length === 0) return;
         // wme-selection-changed fires before WME finishes rendering the sidebar.
         // Defer until the next event loop tick so wz-alert.sidebar-alert exists in the DOM.
@@ -2684,8 +2818,8 @@
             // The "Review requests" button lives inside wz-alert's shadow DOM as a wz-button,
             // which in turn wraps a native <button> in its own shadow DOM.
             const wzAlert = document.querySelector(WME_DOM.sidebarAlert);
-            const wzBtn = wzAlert?.shadowRoot?.querySelector('wz-button');
-            const btn = wzBtn?.shadowRoot?.querySelector('button') ?? wzBtn;
+            const wzBtn = wzAlert?.shadowRoot?.querySelector(WME_DOM.sidebarAlertButton);
+            const btn = wzBtn?.shadowRoot?.querySelector(WME_DOM.sidebarAlertButtonInner) ?? wzBtn;
             if (btn) btn.click();
         }, 300);
     }
@@ -2841,13 +2975,13 @@
         return Orthogonalize();
     }
 
-    function OrthogonalizePlace() {
-        const selected = safeGetSelection();
+    async function OrthogonalizePlace() {
+        const selected = await safeGetSelection();
         if (selected?.objectType === 'venue') {
-            const selectedVenue = sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
+            const selectedVenue = await sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
             if (selectedVenue?.geometry?.type === 'Polygon') {
                 const newGeom = GeoJSONOrthogonalizeGeometry(selectedVenue.geometry.coordinates);
-                if (!GeomArraysEqual(selectedVenue.geometry.coordinates[0], newGeom)) sdk.DataModel.Venues.updateVenue({ venueId: selected.ids[0], geometry: turf.polygon([newGeom]).geometry });
+                if (!GeomArraysEqual(selectedVenue.geometry.coordinates[0], newGeom)) await sdk.DataModel.Venues.updateVenue({ venueId: selected.ids[0], geometry: turf.polygon([newGeom]).geometry });
             }
         }
     }
@@ -2871,29 +3005,29 @@
         return Math.round(val * multiplier) / multiplier;
     }
 
-    function SimplifyPlace() {
-        const selected = safeGetSelection();
+    async function SimplifyPlace() {
+        const selected = await safeGetSelection();
         if (!selected) return;
         if (selected.objectType === 'venue') {
-            const venue = sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
+            const venue = await sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
             if (!venue || venue.geometry.type === 'Point') return;
             // Convert SimplifyFactor (Mercator meters) to approximate degrees
             const toleranceDeg = Number.parseFloat(settings.SimplifyFactor) / 111320;
             const newGeometry = turf.simplify(venue.geometry, { tolerance: toleranceDeg });
-            sdk.DataModel.Venues.updateVenue({ venueId: selected.ids[0], geometry: newGeometry });
+            await sdk.DataModel.Venues.updateVenue({ venueId: selected.ids[0], geometry: newGeometry });
         }
         if (selected.objectType === 'mapComment') {
-            const mc = sdk.DataModel.MapComments.getById({ mapCommentId: selected.ids[0] });
+            const mc = await sdk.DataModel.MapComments.getById({ mapCommentId: selected.ids[0] });
             if (!mc || mc.geometry.type === 'Point') return;
             const toleranceDeg = Number.parseFloat(settings.SimplifyFactor) / 111320;
             const newGeometry = turf.simplify(mc.geometry, { tolerance: toleranceDeg });
-            sdk.DataModel.MapComments.updateComment({ mapCommentId: selected.ids[0], geometry: newGeometry });
+            await sdk.DataModel.MapComments.updateComment({ mapCommentId: selected.ids[0], geometry: newGeometry });
         }
     }
 
-    function ViewEditPlaceGeom() {
+    async function ViewEditPlaceGeom() {
         $('#pieViewEditGeom').remove();
-        const isMapComment = safeGetSelection()?.objectType === 'mapComment';
+        const isMapComment = (await safeGetSelection())?.objectType === 'mapComment';
         const applyBtn = (id) => !isMapComment ? `<button class="pie-geom-apply-btn" id="${id}">Apply</button>` : '';
         var $section = $('<div>');
         $section.html(
@@ -2926,9 +3060,9 @@
 
         $(WME_DOM.wazeMap).append($section.html());
 
-        updateGeometryInputs();
+        await updateGeometryInputs();
 
-        $('#pieBtnApplyStandardGeom').click(function () {
+        $('#pieBtnApplyStandardGeom').click(pieSafe(async function () {
             const lines = $('#piePlaceGeomStandard').val().split('\n');
             const polygonGeometry = [];
 
@@ -2943,14 +3077,14 @@
                 polygonGeometry.push([parseFloat(coords[2]), parseFloat(coords[1])]);
             }
 
-            saveNewPlaceGeometry(polygonGeometry);
-            updateGeometryInputs();
+            await saveNewPlaceGeometry(polygonGeometry);
+            await updateGeometryInputs();
             const $btn = $(this);
             $btn.text('✓ Applied').prop('disabled', true);
             setTimeout(() => { $btn.text('Apply').prop('disabled', false); }, 1500);
-        });
+        }));
 
-        $('#pieBtnApplyWazeGeom').click(function () {
+        $('#pieBtnApplyWazeGeom').click(pieSafe(async function () {
             const lines = $('#piePlaceGeomWaze').val().split('\n');
             const polygonGeometry = [];
 
@@ -2967,14 +3101,14 @@
                 }
             }
 
-            saveNewPlaceGeometry(polygonGeometry);
-            updateGeometryInputs();
+            await saveNewPlaceGeometry(polygonGeometry);
+            await updateGeometryInputs();
             const $btn = $(this);
             $btn.text('✓ Applied').prop('disabled', true);
             setTimeout(() => { $btn.text('Apply').prop('disabled', false); }, 1500);
-        });
+        }));
 
-        $('#pieBtnApplyWKTGeom').click(function () {
+        $('#pieBtnApplyWKTGeom').click(pieSafe(async function () {
             const raw = $('#piePlaceGeomWKT').val().replace(/\s+/g, ' ').trim();
             const match = raw.match(/POLYGON\s*\(\s*(.*?)\s*\)/i);
             if (!match) {
@@ -3000,19 +3134,19 @@
             const last = polygonGeometry[polygonGeometry.length - 1];
             if (first && last && first[0] === last[0] && first[1] === last[1]) polygonGeometry.pop();
 
-            saveNewPlaceGeometry(polygonGeometry);
-            updateGeometryInputs();
+            await saveNewPlaceGeometry(polygonGeometry);
+            await updateGeometryInputs();
             const $btn = $(this);
             $btn.text('✓ Applied').prop('disabled', true);
             setTimeout(() => { $btn.text('Apply').prop('disabled', false); }, 1500);
-        });
+        }));
 
-        $('#pieGeomClose').click(async function () {
+        $('#pieGeomClose').click(pieSafe(async function () {
             $('#pieViewEditGeom').remove();
-        });
+        }));
     }
 
-    function saveNewPlaceGeometry(polygonGeometry) {
+    async function saveNewPlaceGeometry(polygonGeometry) {
         if (polygonGeometry.length < 1) {
             WazeWrap.Alerts.error(GM_info.script.name, 'Unable to Parse Coordinates');
             return;
@@ -3027,30 +3161,30 @@
             polygonGeometry.push(structuredClone(polygonGeometry[0]));
             newGeom = turf.polygon([polygonGeometry]).geometry;
         }
-        const selected = safeGetSelection();
+        const selected = await safeGetSelection();
         if (selected?.objectType === 'venue') {
-            const selectedVenue = sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
+            const selectedVenue = await sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
             if (!selectedVenue) return;
-            sdk.DataModel.Venues.updateVenue({ geometry: newGeom, venueId: selectedVenue.id });
+            await sdk.DataModel.Venues.updateVenue({ geometry: newGeom, venueId: selectedVenue.id });
         } else if (selected?.objectType === 'mapComment') {
-            const mc = sdk.DataModel.MapComments.getById({ mapCommentId: selected.ids[0] });
+            const mc = await sdk.DataModel.MapComments.getById({ mapCommentId: selected.ids[0] });
             if (!mc) return;
-            sdk.DataModel.MapComments.updateComment({ geometry: newGeom, mapCommentId: mc.id });
+            await sdk.DataModel.MapComments.updateComment({ geometry: newGeom, mapCommentId: mc.id });
         }
     }
 
-    function updateGeometryInputs() {
-        const selection = safeGetSelection();
+    async function updateGeometryInputs() {
+        const selection = await safeGetSelection();
         let currentGeom;
         if (selection?.objectType === 'venue') {
-            const selectedVenue = sdk.DataModel.Venues.getById({ venueId: selection.ids[0] });
+            const selectedVenue = await sdk.DataModel.Venues.getById({ venueId: selection.ids[0] });
             if (!selectedVenue || selectedVenue.geometry.type === 'Point') {
                 console.error('No polygon geometry available for selected venue');
                 return;
             }
             currentGeom = selectedVenue.geometry.coordinates[0];
         } else if (selection?.objectType === 'mapComment') {
-            const mc = sdk.DataModel.MapComments.getById({ mapCommentId: selection.ids[0] });
+            const mc = await sdk.DataModel.MapComments.getById({ mapCommentId: selection.ids[0] });
             if (!mc || mc.geometry.type === 'Point') {
                 console.error('No polygon geometry available for selected map comment');
                 return;
@@ -3093,27 +3227,27 @@
         $('#pieViewEditGeom').remove(); //remove the Place geometry window when the option is disabled or a Place is de-selected
         if (!settings.GeometryMods) return;
 
-        const selected = safeGetSelection();
+        const selected = await safeGetSelection();
         let geometry;
         if (selected?.objectType === 'mapComment') {
-            const mc = sdk.DataModel.MapComments.getById({ mapCommentId: selected.ids[0] });
+            const mc = await sdk.DataModel.MapComments.getById({ mapCommentId: selected.ids[0] });
             if (mc) geometry = mc.geometry;
         }
         if (selected?.objectType === 'venue') {
-            const venue = sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
+            const venue = await sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
             if (venue) geometry = venue.geometry;
         }
 
         if (geometry) {
             const isPoint = geometry.type === 'Point';
-            const isMapComment = safeGetSelection()?.objectType === 'mapComment';
+            const isMapComment = (await safeGetSelection())?.objectType === 'mapComment';
             if (isPoint && !isMapComment) return; // Geometry section is only for area places
             await new Promise((r) => setTimeout(r, 150));
             $('#pieGeometryMods').remove(); // re-remove after delay to handle concurrent calls
             let $GeomMods = $(
                 `<div class="form-group" id="pieGeometryMods"><label class="control-label">Geometry</label><div class="controls">${!isMapComment && !isPoint ? '<i id="pieorthogonalize" title="Orthogonalize" class="fa fa-plus-square-o fa-2x" aria-hidden="true" style="cursor:pointer;"></i> <i id="piesimplifyplace" title="Simplify" class="fa fa-magic fa-2x" aria-hidden="true" style="cursor:pointer;"></i>' : ''} ${!isPoint ? '<i id="pierotate" title="Allow rotating the Place" class="fa fa-repeat fa-2x" aria-hidden="true" style="cursor:pointer; color:' + (settings.Rotate ? 'rgb(0,180,0)' : 'black') + '"></i> <i id="pieresize" title="Allow resizing the Place. While enabled the geometry cannot be modified" class="fa fa-expand fa-2x" aria-hidden="true" style="cursor:pointer; color:' + (settings.Resize ? 'rgb(0,180,0)' : 'black') + '"></i>' : ''} <i id="pieEditGeom" class="fa fa-pencil-square-o fa-2x" aria-hidden="true" style="cursor:pointer;"></i> <i id="pieClearGeom" title="Clear geometry" class="fa fa-times fa-2x" aria-hidden="true" style="cursor:pointer; color:red;"></i></div></div>`,
             );
-            if (safeGetSelection()?.objectType === 'mapComment') {
+            if ((await safeGetSelection())?.objectType === 'mapComment') {
                 $GeomMods.css({ background: 'var(--surface_default)', 'border-radius': '8px', padding: 'var(--space-xs) var(--space-s)', margin: 'var(--space-xs) 0' });
                 $GeomMods.prepend(
                     '<div style="font-size:10px;font-weight:600;letter-spacing:.8px;text-transform:uppercase;color:var(--content_p3);padding-bottom:var(--space-xxs);margin-bottom:var(--space-xs);border-bottom:1px solid var(--hairline);">Place Interface Enhancements</div>',
@@ -3133,75 +3267,389 @@
                 $(WME_DOM.venueExternalProviders).after($GeomMods);
             }
 
-            $('#pieorthogonalize').click(async function () {
-                OrthogonalizePlace();
-            });
+            $('#pieorthogonalize').click(pieSafe(async function () {
+                await OrthogonalizePlace();
+            }));
 
-            $('#piesimplifyplace').click(async function () {
-                SimplifyPlace();
-            });
+            $('#piesimplifyplace').click(pieSafe(async function () {
+                await SimplifyPlace();
+            }));
 
-            $('#pieEditGeom').click(async function () {
-                ViewEditPlaceGeom();
-            });
+            $('#pieEditGeom').click(pieSafe(async function () {
+                await ViewEditPlaceGeom();
+            }));
 
-            $('#pieClearGeom').click(async function () {
-                const sel = safeGetSelection();
+            $('#pieClearGeom').click(pieSafe(async function () {
+                const sel = await safeGetSelection();
                 if (!sel) return;
                 if (sel.objectType === 'venue') {
-                    const selectedVenue = sdk.DataModel.Venues.getById({ venueId: sel.ids[0] });
+                    const selectedVenue = await sdk.DataModel.Venues.getById({ venueId: sel.ids[0] });
                     if (!selectedVenue || selectedVenue.geometry.type === 'Point') return;
                     // Replace with a small square (~20m radius) centred on the venue
                     const center = turf.centroid(selectedVenue.geometry);
                     const smallSquare = turf.circle(center, 0.02, { steps: 4, units: 'kilometers' });
-                    sdk.DataModel.Venues.updateVenue({ venueId: selectedVenue.id, geometry: smallSquare.geometry });
+                    await sdk.DataModel.Venues.updateVenue({ venueId: selectedVenue.id, geometry: smallSquare.geometry });
                 } else if (sel.objectType === 'mapComment') {
-                    const mc = sdk.DataModel.MapComments.getById({ mapCommentId: sel.ids[0] });
+                    const mc = await sdk.DataModel.MapComments.getById({ mapCommentId: sel.ids[0] });
                     if (!mc || mc.geometry.type === 'Point') return;
                     const center = turf.centroid(mc.geometry);
                     const smallSquare = turf.circle(center, 0.02, { steps: 4, units: 'kilometers' });
-                    sdk.DataModel.MapComments.updateComment({ mapCommentId: mc.id, geometry: smallSquare.geometry });
+                    await sdk.DataModel.MapComments.updateComment({ mapCommentId: mc.id, geometry: smallSquare.geometry });
                 }
-            });
+            }));
 
-            $('#pierotate').click(function () {
+            $('#pierotate').click(pieSafe(async function () {
                 settings.Rotate = !settings.Rotate;
                 $('#pierotate').css('color', settings.Rotate ? 'rgb(0,180,0)' : 'black');
                 saveSettings();
-                if (settings.Rotate) sdk.Map.enablePolygonRotation();
+                if (settings.Rotate) await sdk.Map.enablePolygonRotation();
                 else {
                     try {
-                        sdk.Map.disablePolygonRotation();
+                        await sdk.Map.disablePolygonRotation();
                     } catch (_) {}
                 }
-            });
+            }));
 
-            $('#pieresize').click(function () {
+            $('#pieresize').click(pieSafe(async function () {
                 settings.Resize = !settings.Resize;
                 $('#pieresize').css('color', settings.Resize ? 'rgb(0,180,0)' : 'black');
                 saveSettings();
-                if (settings.Resize) sdk.Map.enablePolygonResize();
+                if (settings.Resize) await sdk.Map.enablePolygonResize();
                 else {
                     try {
-                        sdk.Map.disablePolygonResize();
+                        await sdk.Map.disablePolygonResize();
                     } catch (_) {}
                 }
-            });
+            }));
 
             //activate the changes when a Place is selected (polygon only)
             if (!isPoint) {
-                if (settings.Rotate) sdk.Map.enablePolygonRotation();
-                if (settings.Resize) sdk.Map.enablePolygonResize();
+                if (settings.Rotate) await sdk.Map.enablePolygonRotation();
+                if (settings.Resize) await sdk.Map.enablePolygonResize();
             }
-        } else if (!(getSelectedFeatures().length > 0) && (lastSelectedFeature === 'venue' || lastSelectedFeature === 'mapComment')) {
+        } else if (!((await getSelectedFeatures()).length > 0) && (lastSelectedFeature === 'venue' || lastSelectedFeature === 'mapComment')) {
             // SDK throws if rotation/resize was never enabled (e.g. last selected was a point place)
             try {
-                sdk.Map.disablePolygonRotation();
+                await sdk.Map.disablePolygonRotation();
             } catch (_) {}
             try {
-                sdk.Map.disablePolygonResize();
+                await sdk.Map.disablePolygonResize();
             } catch (_) {}
         }
+    }
+
+    /* ── Place category shortcut buttons ───────────────────────────────────────
+       A row of category shortcuts above the Place-name group. Every SDK call is awaited.
+       Each rebuild takes a serial; a rebuild superseded while awaiting stops before
+       touching the DOM, so only the most recent build renders. */
+
+    // Only a single, editable, non-residential, non-parking-lot Place gets the row.
+    async function getCategoryButtonVenue() {
+        if (!settings.AddPlaceCategoriesButtons) return null;
+        try {
+            const selection = await safeGetSelection();
+            if (selection?.objectType !== 'venue' || selection.ids?.length !== 1) return null;
+            const venue = await sdk.DataModel.Venues.getById({ venueId: selection.ids[0] });
+            if (!venue || !Array.isArray(venue.categories) || venue.isResidential ||
+                venue.categories.includes(resCategory) || venue.categories.includes('PARKING_LOT')) return null;
+            if (!(await sdk.DataModel.Venues.hasPermissions({ venueId: venue.id, permission: 'EDIT_PROPERTIES' }))) return null;
+            return venue;
+        } catch (_) {
+            return null; // Fail closed if selection, permissions or the SDK are unavailable.
+        }
+    }
+
+    // Native clear can empty the chips without changing the SDK category list.
+    // Remember the explicit clear request for only this selection. If a real
+    // intervening category change is observed, cancel rather than overwrite it.
+    function hasPendingCategoryClear(venue) {
+        if (!_piePendingCategoryClear) return false;
+        if (!venue || venue.id !== _piePendingCategoryClear.venueId ||
+            (venue.categories.length && JSON.stringify(venue.categories) !== _piePendingCategoryClear.originalCategories)) {
+            _piePendingCategoryClear = null;
+            return false;
+        }
+        return true;
+    }
+
+    function getCategoryButtonAnchor() {
+        const name = document.querySelector(WME_DOM.venueNameInput);
+        const panel = name?.closest(WME_DOM.venueEditGeneral);
+        if (!name || !panel || !name.getClientRects().length) return null;
+        const group = name.closest(WME_DOM.nameGroup);
+        if (group && group !== panel && panel.contains(group)) return group;
+        // PIE already uses the name input's parent as its name group.
+        return name.parentElement !== panel ? name.parentElement : name;
+    }
+
+    // The native category control is a WZ-MULTI-SELECT inside categoriesControl--*.
+    // Its remove-all host is slotted through WZ-AUTOCOMPLETE in an open shadow tree.
+    // Never search the entire editor or click a clear button belonging to another field.
+    function getNativeCategoryClearButton() {
+        const panel = document.querySelector(WME_DOM.venueEditGeneral);
+        if (!panel) return null;
+        const groups = panel.querySelectorAll(WME_DOM.categoriesGroup);
+        if (groups.length !== 1) return null;
+        const multi = groups[0].querySelectorAll(WME_DOM.categoriesMultiSelect);
+        if (multi.length !== 1) return null;
+
+        const hosts = [];
+        function scan(root) {
+            if (!root) return;
+            for (const el of root.querySelectorAll('*')) {
+                if (el.matches(WME_DOM.categoriesRemoveAll)) hosts.push(el);
+                if (el.shadowRoot) scan(el.shadowRoot);
+            }
+        }
+        scan(multi[0]);
+        scan(multi[0].shadowRoot);
+        if (hosts.length !== 1) return null;
+        const host = hosts[0];
+        const inner = host.shadowRoot?.querySelectorAll(WME_DOM.categoriesClearIcon);
+        if (inner?.length !== 1) return null;
+        const button = inner[0];
+        if (!button.isConnected || button.disabled || host.hasAttribute('disabled') ||
+            host.getAttribute('aria-disabled') === 'true' || !button.getClientRects().length) return null;
+        if (getComputedStyle(button).visibility === 'hidden') return null;
+        return button;
+    }
+
+    // The original PIE buttons used a parent-category WME toolbar sprite, even
+    // for subcategories. Retain that mapping and the exact category tooltip.
+    async function getCategoryButtonIconKey(id) {
+        const [subs] = await _getCategoryLists();
+        const sub = subs.find(s => s.subCategoryId === id);
+        const key = (sub?.categoryId || id).toLowerCase().replaceAll('_', '-');
+        if (key === 'culture-and-entertainment') return 'culture-and-entertainement';
+        return key;
+    }
+
+    function loadCategorySprite() {
+        // The original asset may have been retired. Probe once; keep fallback
+        // glyphs if the image is unavailable, blocked or does not load.
+        if (!_pieCategorySpritePromise) {
+            _pieCategorySpritePromise = new Promise(resolve => {
+                const sprite = new Image();
+                const timer = setTimeout(() => resolve(null), 4000);
+                sprite.onload = () => {
+                    clearTimeout(timer);
+                    resolve(sprite.naturalWidth >= 99 && sprite.naturalHeight >= 87 ? sprite.src : null);
+                };
+                sprite.onerror = () => { clearTimeout(timer); resolve(null); };
+                sprite.src = 'https://editor-assets.waze.com/beta/img/toolbar022c8e4d1f16c3825705364ff337bf1b.png';
+            });
+        }
+        return _pieCategorySpritePromise;
+    }
+
+    function renderCategoryButtonIcon(button, category, iconKey) {
+        if (!category) {
+            button.textContent = '×';
+            return;
+        }
+        const fallback = {
+            'car-services': 'car',
+            'transportation': 'bus',
+            'professional-and-public': 'building',
+            'shopping-and-services': 'shopping-cart',
+            'food-and-drink': 'cutlery',
+            'culture-and-entertainement': 'film',
+            'other': 'map-marker',
+            'lodging': 'bed',
+            'outdoors': 'tree',
+            'natural-features': 'leaf',
+            'crisis-location': 'exclamation-triangle'
+        };
+        const legacyKeys = new Set(['car-services', 'transportation', 'professional-and-public',
+            'shopping-and-services', 'food-and-drink', 'culture-and-entertainement', 'other',
+            'lodging', 'outdoors', 'natural-features']);
+        const glyph = document.createElement('i');
+        glyph.className = 'fa fa-' + (fallback[iconKey] || 'map-marker');
+        glyph.setAttribute('aria-hidden', 'true');
+        button.append(glyph);
+        if (legacyKeys.has(iconKey)) {
+            loadCategorySprite().then(url => {
+                if (!url || !button.isConnected) return;
+                const sprite = document.createElement('span');
+                sprite.className = 'pie-category-sprite pie-' + iconKey;
+                sprite.setAttribute('aria-hidden', 'true');
+                // The verified 1x asset is used even on high-DPI screens,
+                // so an unavailable 2x legacy URL cannot blank the button.
+                sprite.style.backgroundImage = 'url("' + url + '")';
+                sprite.style.backgroundSize = '99px 87px';
+                glyph.replaceWith(sprite);
+            });
+        }
+    }
+
+    async function getCategoryButtonOptions() {
+        const options = [];
+        const seen = new Set();
+        for (const id of settings.NewPlacesList.slice(0, 12)) {
+            if (!id || id === 'NONE' || id === resCategory || id === 'PARKING_LOT' || seen.has(id)) continue;
+            const label = await _getCategoryLocalizedName(id);
+            if (!label) continue;
+            seen.add(id);
+            options.push({ id, label, iconKey: await getCategoryButtonIconKey(id) });
+        }
+        return options;
+    }
+
+    function scheduleCategoryButtons() {
+        if (_pieCategoryRefreshTimer !== null) return;
+        _pieCategoryRefreshTimer = setTimeout(() => {
+            _pieCategoryRefreshTimer = null;
+            AddPlaceCategoriesButtons().catch(e => console.error('PIE: category buttons', e));
+        }, 50);
+    }
+
+    function initPlaceCategoryButtons() {
+        // Observe panel rebuilds and deferred rendering, not the entire map.
+        const editPanel = document.querySelector(WME_DOM.editPanel);
+        if (editPanel) {
+            const observer = new MutationObserver(() => scheduleCategoryButtons());
+            // Watch the containing sidebar as well, so a replaced edit-panel is covered.
+            observer.observe(editPanel.parentElement || editPanel, { childList: true, subtree: true,
+                attributes: true, attributeFilter: ['hidden', 'aria-hidden', 'style', 'class'] });
+        }
+        sdk.Events.on({ eventName: 'wme-selection-changed', eventHandler: pieSafe(async () => {
+            // Invalidate any rebuild still awaiting the previous selection. A pending native
+            // clear survives only while the same single editable Place stays selected.
+            _pieCategoryBuildSerial++;
+            hasPendingCategoryClear(await getCategoryButtonVenue());
+            document.getElementById('piePlaceCategoriesButtonsContainer')?.remove();
+            scheduleCategoryButtons();
+        }) });
+        sdk.Events.on({ eventName: 'wme-after-undo', eventHandler: () => {
+            _pieCategoryActionSerial++;
+            _piePendingCategoryClear = null;
+            scheduleCategoryButtons();
+        } });
+        sdk.Events.on({ eventName: 'wme-data-model-objects-changed', eventHandler: ({ dataModelName }) => {
+            if (dataModelName === 'venues') scheduleCategoryButtons();
+        } });
+        for (const eventName of ['wme-after-edit', 'wme-after-redo-clear', 'wme-no-edits']) {
+            sdk.Events.on({ eventName, eventHandler: scheduleCategoryButtons });
+        }
+        scheduleCategoryButtons();
+    }
+
+    function setCategoryStatus(text) {
+        const el = document.querySelector('#piePlaceCategoriesButtonsContainer .pie-category-status');
+        if (!el) return;
+        el.textContent = text;
+        el.classList.remove('pie-category-pending');
+    }
+
+    async function verifyCategoryReplacement(venueId, category, actionSerial) {
+        if (actionSerial !== _pieCategoryActionSerial) return;
+        const selected = await getCategoryButtonVenue();
+        if (!selected || selected.id !== venueId || hasPendingCategoryClear(selected)) return;
+        if (selected.categories.length !== 1 || selected.categories[0] !== category) {
+            setCategoryStatus('WME did not confirm the replacement. Verify categories before saving.');
+        }
+    }
+
+    async function AddPlaceCategoriesButtons() {
+        const token = ++_pieCategoryBuildSerial;
+        const venue = await getCategoryButtonVenue();
+        if (token !== _pieCategoryBuildSerial) return;
+        if (!venue) _piePendingCategoryClear = null;
+        let options = null;
+        if (venue) {
+            try { options = await getCategoryButtonOptions(); }
+            catch (e) { console.warn('PIE: category options unavailable', e); }
+            if (token !== _pieCategoryBuildSerial) return;
+        }
+        // Read the DOM only after the last await, so the anchor and row are current.
+        const row = document.getElementById('piePlaceCategoriesButtonsContainer');
+        const anchor = venue ? getCategoryButtonAnchor() : null;
+        if (!venue || !anchor || !options) {
+            row?.remove();
+            return;
+        }
+        const pendingClear = hasPendingCategoryClear(venue);
+        const signature = JSON.stringify([venue.id, venue.categories, options, pendingClear]);
+        if (row?.dataset.signature === signature && row.nextElementSibling === anchor) return;
+        row?.remove();
+
+        const container = document.createElement('div');
+        container.id = 'piePlaceCategoriesButtonsContainer';
+        container.dataset.signature = signature;
+        const buttons = document.createElement('div');
+        buttons.className = 'pie-category-buttons';
+        buttons.setAttribute('role', 'group');
+        buttons.setAttribute('aria-label', 'PIE place category shortcuts');
+        const status = document.createElement('div');
+        status.className = 'pie-category-status';
+        status.setAttribute('role', 'status');
+        if (pendingClear) {
+            status.textContent = 'Cleared — choose a replacement category.';
+            status.classList.add('pie-category-pending');
+        }
+        container.append(buttons, status);
+        const addButton = (label, category, iconKey) => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.title = category ? (pendingClear ? 'Replace with: ' : 'Add category: ') + label : 'Clear current categories (choose a replacement next)';
+            button.setAttribute('aria-label', button.title);
+            renderCategoryButtonIcon(button, category, iconKey);
+            button.disabled = category ? !pendingClear && venue.categories.includes(category) : pendingClear || !venue.categories.length;
+            if (!category) button.classList.add('pie-category-clear');
+            button.addEventListener('click', pieSafe(async event => {
+                event.preventDefault();
+                event.stopPropagation();
+                // A button from an old or hidden panel must never modify a new selection.
+                const current = await getCategoryButtonVenue();
+                if (!container.isConnected || !container.getClientRects().length ||
+                    !current || current.id !== venue.id || !getCategoryButtonAnchor()) return;
+                const replacePending = hasPendingCategoryClear(current);
+                // If native or other edits changed the list since this row was built,
+                // refresh it first rather than silently applying a different action.
+                if (replacePending !== pendingClear) {
+                    scheduleCategoryButtons();
+                    return;
+                }
+                if (category && !replacePending && current.categories.includes(category)) return;
+                if (!category && (replacePending || !current.categories.length)) return;
+                const actionSerial = ++_pieCategoryActionSerial;
+                try {
+                    if (category) {
+                        // After Clear, replace the complete SDK list once. Otherwise keep the
+                        // existing additive behavior. Never invoke Save.
+                        const categories = replacePending ? [category] : [...current.categories, category];
+                        await sdk.DataModel.Venues.updateVenue({ venueId: current.id, categories });
+                        _piePendingCategoryClear = null;
+                        if (replacePending) setTimeout(pieSafe(() => verifyCategoryReplacement(current.id, category, actionSerial)), 250);
+                    } else {
+                        const nativeClear = getNativeCategoryClearButton();
+                        if (!nativeClear) {
+                            setCategoryStatus('Native category clear button not available. No edit was made.');
+                            return;
+                        }
+                        // Arm replacement before invoking the native control, which may
+                        // synchronously refresh the panel or notify selection.
+                        _piePendingCategoryClear = { venueId: current.id, originalCategories: JSON.stringify(current.categories) };
+                        try {
+                            nativeClear.click();
+                        } catch (error) {
+                            _piePendingCategoryClear = null;
+                            throw error;
+                        }
+                        // Rebuild now so the previously assigned categories become replacement choices.
+                        await AddPlaceCategoriesButtons();
+                    }
+                } catch (error) {
+                    console.warn('[PIE] Category shortcut rejected:', error);
+                    setCategoryStatus('WME rejected the category edit. No automatic save was attempted.');
+                }
+                scheduleCategoryButtons();
+            }));
+            buttons.append(button);
+        };
+        addButton('Clear categories', null);
+        options.forEach(({ id, label, iconKey }) => addButton(label, id, iconKey));
+        anchor.before(container);
     }
 
     function getOrCreateNameButtonContainer() {
@@ -3215,7 +3663,7 @@
 
     function getOrCreateAddressButtonContainer() {
         if (!$('#pieAddressButtonsContainer').length) {
-            const $addressGroup = $(WME_DOM.addressEdit).closest('.form-group');
+            const $addressGroup = $(WME_DOM.addressEdit).closest(WME_DOM.addressGroup);
             $addressGroup.css('position', 'relative');
             $addressGroup.prepend('<div id="pieAddressButtonsContainer" style="position:absolute; top:4px; right:4px; z-index:100; display:flex; gap:4px; align-items:center;"></div>');
         }
@@ -3226,31 +3674,31 @@
         $('#pieCrosshairs').remove();
         await new Promise((r) => setTimeout(r, 100));
         $('#pieCrosshairs').remove(); // re-remove after delay to handle concurrent calls
-        if (!getSelectedPlace()) return;
+        if (!await getSelectedPlace()) return;
         const $crosshairs = $('<div style="cursor:pointer;" id="pieCrosshairs" title="Zoom and center on Place"><i class="fa fa-crosshairs fa-lg" id="placeCrosshair" aria-hidden="true"></i></div>');
         getOrCreateNameButtonContainer().append($crosshairs);
-        $('#pieCrosshairs').click(async function () {
-            CenterOnPlace(settings.PlaceZoom);
-        });
+        $('#pieCrosshairs').click(pieSafe(async function () {
+            await CenterOnPlace(settings.PlaceZoom);
+        }));
         $('#pieCrosshairs').mouseenter(function () {
-            window.addEventListener('keydown', copyPLHotkeyEvent, false);
+            window.addEventListener('keydown', pieSafe(copyPLHotkeyEvent), false);
         });
         $('#pieCrosshairs').mouseleave(function () {
-            window.removeEventListener('keydown', copyPLHotkeyEvent);
+            window.removeEventListener('keydown', pieSafe(copyPLHotkeyEvent));
         });
     }
 
-    var copyPLHotkeyEvent = function (e) {
-        if ((e.metaKey || e.ctrlKey) && e.which === 67) copyToClipboard(getPermalink(wazePL.getAttribute('href')));
+    var copyPLHotkeyEvent = async function (e) {
+        if ((e.metaKey || e.ctrlKey) && e.which === 67) copyToClipboard(await getPermalink(await sdk.Map.getPermalink()));
     };
 
     function _applyExtProviderTitles() {
         // Skip items already processed by PIE
-        $('.external-provider-content:not([data-pie-ext])').each(function () {
+        $((WME_DOM.externalProviderContent + ':not([data-pie-ext])')).each(function () {
             const $content = $(this);
             const fullText = $content.text().trim();
             if (!fullText) return;
-            const href = $content.closest('wz-list-item').find('a.url').attr('href') || '';
+            const href = $content.closest(WME_DOM.externalProviderItem).find(WME_DOM.externalProviderUrl).attr('href') || '';
             const cidMatch = href.match(/cid=(\d+)/);
             // Mark as processed so MutationObserver reruns don't double-inject
             $content.attr('data-pie-ext', '1');
@@ -3272,18 +3720,17 @@
         }
         if (!isChecked('_cbShowExternalProviderTooltip')) return;
         await new Promise((r) => setTimeout(r, 100));
-        if (safeGetSelection()?.objectType !== 'venue') return;
+        if ((await safeGetSelection())?.objectType !== 'venue') return;
 
         // Set titles on items already in the DOM
         _applyExtProviderTitles();
 
         // External provider data loads async — watch the list for items added after our delay
-        const list = document.querySelector('.external-providers-list');
+        const list = document.querySelector(WME_DOM.externalProvidersList);
+        // No list means this place has no external providers (e.g. residential points); nothing to watch.
         if (list) {
             _extProviderObserver = new MutationObserver(_applyExtProviderTitles);
             _extProviderObserver.observe(list, { childList: true, subtree: true });
-        } else {
-            console.warn('[PIE] .external-providers-list not found');
         }
     }
 
@@ -3291,24 +3738,24 @@
         $('#pieCopyPlaceButton').remove();
         await new Promise((r) => setTimeout(r, 100));
         $('#pieCopyPlaceButton').remove(); // re-remove after delay to handle concurrent calls
-        const venue = getSelectedPlace();
+        const venue = await getSelectedPlace();
         if (venue && !venue.categories.includes('RESIDENTIAL')) {
             const $PlaceCopyButton = $('<div style="cursor:pointer;" id="pieCopyPlaceButton" title="Creates a copy of this Place"><i class="fa fa-files-o fa-lg" aria-hidden="true"></i></div>');
             getOrCreateNameButtonContainer().append($PlaceCopyButton);
 
-            $('#pieCopyPlaceButton').click(function () {
-                const oldPlace = getSelectedPlace();
+            $('#pieCopyPlaceButton').click(pieSafe(async function () {
+                const oldPlace = await getSelectedPlace();
                 if (!oldPlace) return;
 
                 // Offset geometry 5m east using Turf (0.005 km, bearing 90° = east)
                 const translatedGeom = turf.transformTranslate(turf.feature(oldPlace.geometry), 0.005, 90).geometry;
 
-                const newPlaceId = sdk.DataModel.Venues.addVenue({
+                const newPlaceId = (await sdk.DataModel.Venues.addVenue({
                     category: oldPlace.categories[0],
                     geometry: translatedGeom,
-                }).toString();
+                })).toString();
 
-                sdk.DataModel.Venues.updateVenue({
+                await sdk.DataModel.Venues.updateVenue({
                     venueId: newPlaceId,
                     name: (oldPlace.name ?? '') + ' (copy)',
                     phone: oldPlace.phone,
@@ -3320,13 +3767,12 @@
                     services: oldPlace.services,
                 });
 
-                const oldAddress = sdk.DataModel.Venues.getAddress({ venueId: oldPlace.id });
-                sdk.DataModel.Venues.updateAddress({
+                const oldAddress = await sdk.DataModel.Venues.getAddress({ venueId: oldPlace.id });
+                await sdk.DataModel.Venues.updateAddress({
                     venueId: newPlaceId,
-                    houseNumber: oldAddress?.houseNumber,
-                    streetId: oldAddress?.street?.id,
+                    addressData: { houseNumber: oldAddress?.houseNumber, streetId: oldAddress?.street?.id },
                 });
-            });
+            }));
         }
     }
 
@@ -3334,7 +3780,7 @@
         $('#pieSearchButton').remove();
         await new Promise((r) => setTimeout(r, 100));
         $('#pieSearchButton').remove(); // re-remove after delay to handle concurrent calls
-        if (hasPlaceSelected()) {
+        if (await hasPlaceSelected()) {
             const $search = $('<i class="fa fa-search" id="pieSearchButton" title="Fills the search bar with the address" aria-hidden="true" style="cursor:pointer;"></i>');
 
             getOrCreateAddressButtonContainer().append($search);
@@ -3349,8 +3795,8 @@
                 // The search input is nested in two shadow roots:
                 // #search-autocomplete (shadow) → wz-text-input (shadow) → <input>
                 const autocomplete = document.querySelector(WME_DOM.searchAutocomplete);
-                const textInputEl = autocomplete?.shadowRoot?.querySelector('wz-text-input');
-                const searchEl = textInputEl?.shadowRoot?.querySelector('input');
+                const textInputEl = autocomplete?.shadowRoot?.querySelector(WME_DOM.searchTextInput);
+                const searchEl = textInputEl?.shadowRoot?.querySelector(WME_DOM.searchInput);
                 if (!searchEl) {
                     console.warn('[PIE] Search bar input not found inside #search-autocomplete shadow DOM');
                     return;
@@ -3367,50 +3813,52 @@
         setTimeout(() => {
             $(WME_DOM.venueDescription).append('<i class="fa fa-times-circle clearButton" style="position:absolute; top:0; right:0;"></i>');
             $(WME_DOM.venueDescription).css('position', 'relative');
-            $('.clearButton').click(async function () {
-                sdk.DataModel.Venues.updateVenue({ venueId: getSelectedFeatures()[0].id, description: '' });
-            });
+            $('.clearButton').click(pieSafe(async function () {
+                const clearedVenue = (await getSelectedFeatures())[0];
+                if (clearedVenue) await sdk.DataModel.Venues.updateVenue({ venueId: clearedVenue.id, description: '' });
+                else console.error('PIE: Description not cleared: no Place selected.');
+            }));
         }, 0);
     }
 
-    function AddMakePrimaryButtons(attempt) {
-        if (!hasPlaceSelected()) return;
+    async function AddMakePrimaryButtons(attempt) {
+        if (!await hasPlaceSelected()) return;
         attempt = attempt || 1;
-        if ($('.alias-item').length === 0) {
+        if ($(WME_DOM.aliasItem).length === 0) {
             if (attempt <= 10)
-                setTimeout(function () {
-                    AddMakePrimaryButtons(attempt + 1);
-                }, 100);
+                setTimeout(pieSafe(async function () {
+                    await AddMakePrimaryButtons(attempt + 1);
+                }), 100);
             return;
         }
-        $('.alias-item').each(function () {
+        $(WME_DOM.aliasItem).each(function () {
             var altItem = $(this);
             if (altItem.find('.makePrimary').length === 0) {
                 var $button = $('<wz-button>', { class: 'makePrimary alias-item-action', color: 'text', size: 'sm', type: 'button', title: I18n.t('pie.aliases.makePrimaryTitle') })
                 .text(I18n.t('pie.aliases.makePrimaryButton'))
-                .click(function () {
-                    var venue = getSelectedPlace();
+                .click(pieSafe(async function () {
+                    var venue = await getSelectedPlace();
                     if (!venue) return;
-                    var toPrimary = altItem.find('.alias-item-content').text().trim();
+                    var toPrimary = altItem.find(WME_DOM.aliasItemContent).text().trim();
                     var aliases = venue.aliases.filter(function (a) {
                         return a !== toPrimary;
                     });
                     aliases.push(venue.name);
-                    sdk.DataModel.Venues.updateVenue({ venueId: venue.id, name: toPrimary, aliases: aliases });
-                });
+                    await sdk.DataModel.Venues.updateVenue({ venueId: venue.id, name: toPrimary, aliases: aliases });
+                }));
                 altItem.find(WME_DOM.venueAliasActions).append($button);
             }
         });
     }
 
-    function CenterOnPlace(zoom) {
-        const selected = safeGetSelection();
+    async function CenterOnPlace(zoom) {
+        const selected = await safeGetSelection();
         if (selected?.objectType !== 'venue') return;
-        const venue = sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
+        const venue = await sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
         if (!venue) return;
         const centroid = venue.geometry.type === 'Point' ? venue.geometry : turf.centroid(venue.geometry).geometry;
-        sdk.Map.centerMapOnGeometry({ geometry: centroid });
-        sdk.Map.setZoomLevel({ zoomLevel: zoom });
+        await sdk.Map.centerMapOnGeometry({ geometry: centroid });
+        await sdk.Map.setZoomLevel({ zoomLevel: zoom });
     }
 
     function isChecked(checkboxId) {
@@ -3422,7 +3870,7 @@
     }
 
     function noActions() {
-        setTimeout(updatePlaceSizeDisplay, 100); //have to put in a delay for when the user uses undo to clear all actions - WME updates on top of my changes otherwise.
+        setTimeout(pieSafe(updatePlaceSizeDisplay), 100); //have to put in a delay for when the user uses undo to clear all actions - WME updates on top of my changes otherwise.
     }
 
     async function updatePlaceSizeDisplay() {
@@ -3436,9 +3884,9 @@
         
         $(WME_DOM.venueAreaSize).remove();
 
-        const selected = safeGetSelection();
+        const selected = await safeGetSelection();
         if (selected?.objectType === 'venue') {
-            const venue = sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
+            const venue = await sdk.DataModel.Venues.getById({ venueId: selected.ids[0] });
             if (venue && venue.geometry.type === 'Polygon') {
                 const metersArea = turf.area(venue.geometry);
                 if (metersArea > 0) {
@@ -3467,15 +3915,15 @@
       }
     }
 
-      if (settings.GeometryMods) InsertGeometryMods();
+      if (settings.GeometryMods) await InsertGeometryMods();
   }
 
-    var getPermalink = function (currPl) {
+    var getPermalink = async function (currPl) {
         var adjustedPL = currPl.substr(currPl.lastIndexOf('editor')).replace(/&[^&]*Filter=[^&]*|&s=(\d+)/gi, '');
         var lon = adjustedPL.match(/lon=(-?\d+\.\d+)/)[1];
         var lat = adjustedPL.match(/lat=(-?\d+\.\d+)/)[1];
         var zoom = adjustedPL.match(/zoom[Levl]*=\d+/)[0];
-        const venue = getSelectedPlace();
+        const venue = await getSelectedPlace();
         if (!venue) return adjustedPL;
         // SDK venue geometry is WGS84 — no Mercator conversion needed.
         // GeoJSON coordinates are [longitude, latitude].
@@ -3491,15 +3939,15 @@
         navigator.clipboard.writeText(str);
     };
 
-    function buildItemList(itemNumber) {
+    async function buildItemList(itemNumber) {
         const $places = $('<div>');
-        function _getCategorySubCategoryOptions() {
+        async function _getCategorySubCategoryOptions() {
             const mainCategories = new Map();
             const res = [];
-            for (const vc of sdk.DataModel.Venues.getVenueMainCategories()) {
+            for (const vc of await sdk.DataModel.Venues.getVenueMainCategories()) {
                 mainCategories.set(vc.id, { localizedName: vc.localizedName, processed: false });
             }
-            for (const vsc of sdk.DataModel.Venues.getVenueSubCategories()) {
+            for (const vsc of await sdk.DataModel.Venues.getVenueSubCategories()) {
                 const mc = mainCategories.get(vsc.categoryId);
                 if (mc != null) {
                     if (!mc.processed) {
@@ -3514,7 +3962,7 @@
             return res;
         }
         const htmlItems = [`<select id="pieItem${itemNumber}" style="flex:1; min-width:0;">`, `<option value="NONE">-- None --</option>`];
-        htmlItems.push(..._getCategorySubCategoryOptions());
+        htmlItems.push(...await _getCategorySubCategoryOptions());
         htmlItems.push('</select>');
         $places.html(htmlItems.join(' '));
         return $places.html();
@@ -3621,6 +4069,20 @@
       .wme-pie-panel .pie-font-settings { background: #f5f7fa; border: 1px solid #e0e0e0; border-radius: 4px; padding: 5px 8px; margin: 4px 0 6px; }
       .wme-pie-panel .pie-font-row { display: flex; align-items: center; justify-content: space-between; padding: 3px 0; font-size: 11px; color: #333; }
       .wme-pie-panel .pie-font-row + .pie-font-row { border-top: 1px solid #ebebeb; }
+
+      /* Restored category buttons; WME theme variables work in light/dark mode. */
+      #piePlaceCategoriesButtonsContainer { margin: 4px 0 8px; }
+      #piePlaceCategoriesButtonsContainer .pie-category-buttons { display:flex; flex-wrap:wrap; align-items:center; gap:2px; }
+      #piePlaceCategoriesButtonsContainer button { display:inline-flex; align-items:center; justify-content:center; flex:0 0 22px; width:22px; height:23px; box-sizing:border-box; font:inherit; font-size:14px; line-height:1; padding:0; border:1px solid var(--hairline, currentColor); border-radius:4px; background:var(--surface_default, transparent); color:var(--content_default, inherit); cursor:pointer; }
+      #piePlaceCategoriesButtonsContainer .pie-category-sprite { display:inline-block; background-repeat:no-repeat; flex-shrink:0; }
+      [wz-theme="dark"] #piePlaceCategoriesButtonsContainer .pie-category-sprite { filter:brightness(0) invert(1); }
+      #piePlaceCategoriesButtonsContainer button:hover:not(:disabled) { background:var(--surface_hover, transparent); border-color:currentColor; }
+      #piePlaceCategoriesButtonsContainer button:focus-visible { outline:2px solid currentColor; outline-offset:1px; }
+      #piePlaceCategoriesButtonsContainer button:disabled { opacity:.55; cursor:default; }
+      #piePlaceCategoriesButtonsContainer .pie-category-clear { color:var(--alarming, #c93434); font-size:21px; font-weight:bold; }
+      #piePlaceCategoriesButtonsContainer .pie-category-status { font-size:11px; color:var(--alarming, #c93434); }
+      #piePlaceCategoriesButtonsContainer .pie-category-status.pie-category-pending { color:var(--content_p2, inherit); }
+      #piePlaceCategoriesButtonsContainer .pie-category-status:empty { display:none; }
 
       /* Font reset button */
       .wme-pie-panel .pie-font-reset { display: flex; justify-content: center; padding-top: 5px; margin-top: 3px; border-top: 1px solid #e0e0e0; }
@@ -3776,13 +4238,14 @@
   }
 
     async function loadSettings() {
-        var loadedSettings = $.parseJSON(localStorage.getItem('WMEPIE_Settings'));
+        var loadedSettings = JSON.parse(localStorage.getItem('WMEPIE_Settings'));
         var defaultSettings = {
             ShowAreaPlaceSize: false,
             ShowAreaPlaceSizeImperial: false,
             ShowAreaPlaceSizeMetric: false,
             ShowLockButtonsRPP: true,
-            NewPlacesList: sdk.DataModel.Venues.getVenueMainCategories().map((c) => c.id),
+            AddPlaceCategoriesButtons: false,
+            NewPlacesList: (await sdk.DataModel.Venues.getVenueMainCategories()).map((c) => c.id),
             EditRPPAfterCreated: false,
             UseStreetFromClosestSeg: false,
             UseCityFromClosestSeg: false,
@@ -3862,7 +4325,7 @@
         for (const key of _shortcutSettingsKeys) settings[key] = _normalizeShortcut(settings[key]);
 
         if (settings.ShowAreaPlaceSizeImperial === false && settings.ShowAreaPlaceSizeMetric === false)
-            if (sdk.Settings.getUserSettings().isImperial) settings.ShowAreaPlaceSizeImperial = true;
+            if ((await sdk.Settings.getUserSettings()).isImperial) settings.ShowAreaPlaceSizeImperial = true;
             else settings.ShowAreaPlaceSizeMetric = true;
     }
 
@@ -3873,6 +4336,7 @@
                 ShowAreaPlaceSizeImperial: settings.ShowAreaPlaceSizeImperial,
                 ShowAreaPlaceSizeMetric: settings.ShowAreaPlaceSizeMetric,
                 ShowLockButtonsRPP: settings.ShowLockButtonsRPP,
+                AddPlaceCategoriesButtons: settings.AddPlaceCategoriesButtons,
                 NewPlacesList: settings.NewPlacesList,
                 EditRPPAfterCreated: settings.EditRPPAfterCreated,
                 UseStreetFromClosestSeg: settings.UseStreetFromClosestSeg,
@@ -3942,32 +4406,46 @@
         }
     }
 
-    function checkShortcutsChanged() {
-        // getAllShortcuts() returns shortcutKeys in an inconsistent format depending on when it is
-        // called (combo on load, raw after user edits, combo again on next reload). Normalize to
-        // {raw, combo} before comparing so the comparison is format-independent.
-        let triggerSave = false;
-        const shortcuts = sdk.Shortcuts.getAllShortcuts();
-        for (const shortcut of shortcuts) {
-            const settingsKey = _shortcutIdToSettingsKey[shortcut.shortcutId] ?? shortcut.shortcutId;
-            if (!(settingsKey in settings)) continue;
-            const normalized = _normalizeShortcut(shortcut.shortcutKeys);
-            if (settings[settingsKey]?.combo !== normalized.combo) {
-                triggerSave = true;
-                break;
-            }
+    /**
+     * Async gather: reads shortcut keys from the SDK into settings. Returns true when any value changed.
+     * getAllShortcuts() returns a Promise in async mode, so it must be awaited.
+     * getAllShortcuts() returns shortcutKeys in an inconsistent format (combo on load, raw after user edits),
+     * so values are normalized to {raw, combo} before comparing.
+     */
+    async function gatherShortcutsFromSdk() {
+        const shortcuts = await sdk.Shortcuts.getAllShortcuts();
+        const updates = shortcuts
+            .map((s) => [_shortcutIdToSettingsKey[s.shortcutId] ?? s.shortcutId, _normalizeShortcut(s.shortcutKeys)])
+            .filter(([key]) => key in settings);
+        const changed = updates.some(([key, value]) => settings[key]?.combo !== value.combo);
+        if (changed) {
+            for (const [key, value] of updates) settings[key] = value;
+            _shortcutsDirty = true;
         }
-        if (triggerSave) {
-            for (const shortcut of shortcuts) {
-                const settingsKey = _shortcutIdToSettingsKey[shortcut.shortcutId] ?? shortcut.shortcutId;
-                if (settingsKey in settings) settings[settingsKey] = _normalizeShortcut(shortcut.shortcutKeys);
-            }
-            saveSettings();
-        }
+        return changed;
     }
 
-    function loadTranslations() {
-        setTranslations({
+    /** Sync persist: writes settings only when a gather changed shortcut keys. Safe to run from beforeunload. */
+    function persistShortcutsIfChanged() {
+        if (!_shortcutsDirty) return;
+        _shortcutsDirty = false;
+        saveSettings();
+    }
+
+    /** Wraps a script-owned shortcut action: after it runs, gathers SDK shortcut keys and persists if they changed. */
+    function afterShortcutFires(action) {
+        return pieSafe(async () => {
+            try {
+                await action();
+            } finally {
+                await gatherShortcutsFromSdk();
+                persistShortcutsIfChanged();
+            }
+        });
+    }
+
+    async function loadTranslations() {
+        await setTranslations({
             en: {
                 prefs: {
                     title: 'Place Interface Enhancements',
@@ -3982,7 +4460,7 @@
                     ZoomTitle: 'The zoom level to use when centering on a Place',
                     ShowAddressSearch: 'Address search button',
                     ShowAddressSearchTitle: "Show a magnifying glass next to the Place's address.  Clicking this button will load the address into the search box",
-                    ShowPlaceCategoryButtons: 'Add Place category buttons above the categories selection',
+                    ShowPlaceCategoryButtons: 'Show place category buttons above the name',
                     ShowPLAButton: 'Show parking lot button',
                     ShowPLAButtonTitle: "Starts creation mode for a Parking Lot Area Place and will set the name to match this Place\'s name when complete",
                     ShowCopyPlaceButton: 'Copy place button',
@@ -4251,7 +4729,7 @@
                     ZoomTitle: "Niveau de zoom utilisé lorsqu'on se centre sur un lieu",
                     ShowAddressSearch: "Icône de recherche d'adresse",
                     ShowAddressSearchTitle: "Affiche une loupe à côté de l'adresse du lieu. Cliquer ce bouton chargera l'adresse dans la barre de recherche",
-                    ShowPlaceCategoryButtons: 'Ajouter des icônes de catégorie au dessus de la sélection de catégories',
+                    ShowPlaceCategoryButtons: 'Afficher les boutons de catégories au-dessus du nom',
                     ShowPLAButton: 'Afficher le bouton de création de parking',
                     ShowPLAButtonTitle: 'Démarre le mode création de parking pour tracer un parking qui aura le nom du lieu sélectionné',
                     ShowCopyPlaceButton: 'Bouton de clonage de lieu',
@@ -4374,8 +4852,8 @@
         });
     }
 
-    function setTranslations(translations) {
-        const currentLocale = sdk.Settings.getLocale().localeCode;
+    async function setTranslations(translations) {
+        const currentLocale = (await sdk.Settings.getLocale()).localeCode;
         I18n.translations[currentLocale].pie = translations.en;
         // Match: key 'es-419' matches currentLocale 'es' because 'es-419'.startsWith('es')
         // Also match exact: 'fr'.startsWith('fr') = true
