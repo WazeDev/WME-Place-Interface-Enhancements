@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Place Interface Enhancements
 // @namespace    https://greasyfork.org/users/30701-justins83-waze
-// @version      2026.12.27.00
+// @version      2026.12.28.00
 // @description  Enhancements to various Place interfaces
 // @include      https://www.waze.com/editor*
 // @include      https://www.waze.com/*/editor*
@@ -45,7 +45,6 @@
 
     var settings = {};
     var resCategory = 'RESIDENTIAL';
-    var wazePL;
     let hoursparser;
     let GLE;
     let navPointManager = null;
@@ -121,8 +120,6 @@
         layerItemParking:       '#layer-switcher-item_parking_places',
         layerItemResidential:   '#layer-switcher-item_residential_places',
         layerItemVenues:        '#layer-switcher-item_venues',
-        permalinkLink:          '.WazeControlPermalink>a.fa-link',
-        permalinkFallback:      '.permalink',
         // Shadow DOM and generated elements
         sidebarAlertButton:     'wz-button',
         sidebarAlertButtonInner:'button',
@@ -1483,10 +1480,6 @@
         sdk.Events.on({ eventName: 'wme-map-layer-changed', eventHandler: pieSafe(DisplayPlaceNames) });
 
         if (settings.ShowPlaceNames) await DisplayPlaceNames();
-
-        wazePL = document.querySelector(WME_DOM.permalinkLink);
-        if (wazePL == null) wazePL = document.querySelector(WME_DOM.permalinkFallback);
-        wazePL.id = 'wazePermalink';
 
         /******** Hours Parser ************/
         registerEvents(pieSafe(AddHoursParserInterface));
@@ -3696,7 +3689,7 @@
     }
 
     var copyPLHotkeyEvent = async function (e) {
-        if ((e.metaKey || e.ctrlKey) && e.which === 67) copyToClipboard(await getPermalink(wazePL.getAttribute('href')));
+        if ((e.metaKey || e.ctrlKey) && e.which === 67) copyToClipboard(await getPermalink(await sdk.Map.getPermalink()));
     };
 
     function _applyExtProviderTitles() {
